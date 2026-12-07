@@ -3,8 +3,10 @@
 // Package brc24 replays the TPNIL BRC-24 lookup boundary vectors through
 // go-overlay-services' real HTTP routes, in front of an engine that records
 // the question it is asked and answers what each vector states, and points
-// go-sdk's lookup facilitator at the running server. Each result must equal
-// the go-overlay-services observation the vector file records.
+// go-sdk's lookup facilitator at the running server, and at the octet-stream
+// answer the vector file records for overlay-express. Each result must equal
+// the observation the vector file records, and where a vector states an
+// expected result, the recorded verdict on it.
 //
 //	TPNIL_BRC24_VECTORS=<vectors.json> go -C tests/tpnil/brc24 test -tags tpnil -count=1 -v ./...
 package brc24
@@ -20,6 +22,7 @@ import (
 	"mime"
 	"net"
 	"net/http"
+	"net/http/httptest"
 	"os"
 	"reflect"
 	"sort"
@@ -113,8 +116,9 @@ type engineAnswer struct {
 
 type vectorFile struct {
 	Vectors []struct {
-		ID    string `json:"id"`
-		Input struct {
+		ID       string          `json:"id"`
+		Expected json.RawMessage `json:"expected"`
+		Input    struct {
 			Body         *string           `json:"body"`
 			Headers      map[string]string `json:"headers"`
 			EngineAnswer *engineAnswer     `json:"engineAnswer"`
@@ -135,9 +139,68 @@ type recorded struct {
 	Rejected       bool            `json:"rejected"`
 	HTTPStatus     json.RawMessage `json:"httpStatus"`
 	EngineAsked    *question       `json:"engineAsked"`
+	MeetsExpected  *bool           `json:"meetsExpected"`
 	ContentType    string          `json:"contentType"`
 	Body           json.RawMessage `json:"body"`
+	BodyOutputs    []hexOutput     `json:"bodyOutputs"`
 	NotExpressible string          `json:"notExpressible"`
+}
+
+// hexOutput is one output of an answer with its BEEF in hex.
+type hexOutput struct {
+	BeefHex     string `json:"beefHex"`
+	OutputIndex uint32 `json:"outputIndex"`
+}
+
+// expected is a vector's expected result: every member it states must hold.
+type expected struct {
+	Rejected     *bool                      `json:"rejected"`
+	EngineAsked  *question                  `json:"engineAsked"`
+	BodyContains map[string]json.RawMessage `json:"bodyContains"`
+}
+
+// meets reports whether one response meets the expected result.
+func (e expected) meets(rejected bool, asked *lookup.LookupQuestion, body []byte) bool {
+	if e.Rejected != nil && *e.Rejected != rejected {
+		return false
+	}
+	if e.EngineAsked != nil && (asked == nil || asked.Service != e.EngineAsked.Service || !sameJSON(asked.Query, e.EngineAsked.Query)) {
+		return false
+	}
+	if e.BodyContains != nil {
+		var got map[string]json.RawMessage
+		if json.Unmarshal(body, &got) != nil {
+			return false
+		}
+		for member, stated := range e.BodyContains {
+			if !sameJSON(got[member], stated) {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+// recordingClient notes the headers of the last request the facilitator sent.
+type recordingClient struct{ sent http.Header }
+
+func (c *recordingClient) Do(req *http.Request) (*http.Response, error) {
+	c.sent = req.Header.Clone()
+	return http.DefaultClient.Do(req)
+}
+
+// hexAnswer is a client's decoded answer with each BEEF in hex.
+type hexAnswer struct {
+	Type    string      `json:"type"`
+	Outputs []hexOutput `json:"outputs"`
+}
+
+func toHexAnswer(a *lookup.LookupAnswer) hexAnswer {
+	out := hexAnswer{Type: string(a.Type), Outputs: []hexOutput{}}
+	for _, o := range a.Outputs {
+		out.Outputs = append(out.Outputs, hexOutput{BeefHex: hex.EncodeToString(o.Beef), OutputIndex: o.OutputIndex})
+	}
+	return out
 }
 
 // status reads httpStatus, which is one number or one per registration.
@@ -233,7 +296,15 @@ func TestTPNIL_BRC24LookupBoundaryRuntime(t *testing.T) {
 
 	// The answer a vector gets when it states none: that of
 	// brc24.response.output-list.
-	fixed := &lookup.LookupAnswer{Type: lookup.AnswerTypeOutputList, Outputs: []*lookup.OutputListItem{{Beef: []byte{1, 2, 3}, OutputIndex: 0}}}
+	var fixed *lookup.LookupAnswer
+	for _, v := range vf.Vectors {
+		if v.ID == "brc24.response.output-list" && v.Input.EngineAnswer != nil {
+			fixed = toAnswer(t, v.ID, v.Input.EngineAnswer)
+		}
+	}
+	if fixed == nil {
+		t.Fatal("brc24.response.output-list states no engine answer")
+	}
 
 	// The set is named, not counted: a duplicated vector must not stand in for
 	// one that is missing.
@@ -291,6 +362,9 @@ func TestTPNIL_BRC24LookupBoundaryRuntime(t *testing.T) {
 				if !sameJSON(gotJSON, wantAnswer) {
 					t.Fatalf("%s under %s: the go-sdk facilitator decoded %s, recorded %s", v.ID, x.name, gotJSON, wantAnswer)
 				}
+				if !sameJSON(gotJSON, v.Expected) {
+					t.Fatalf("%s under %s: the go-sdk facilitator decoded %s, expected %s", v.ID, x.name, gotJSON, v.Expected)
+				}
 			}
 			t.Logf("BRC24 %s runtime: go-sdk's facilitator decodes the server's answer under both registrations; matches the recorded observation", v.ID)
 			mark(v.ID)
@@ -335,6 +409,21 @@ func TestTPNIL_BRC24LookupBoundaryRuntime(t *testing.T) {
 			t.Fatalf("%s: no request body", v.ID)
 		}
 
+		var exp *expected
+		if len(v.Expected) > 0 && string(v.Expected) != "null" {
+			exp = &expected{}
+			dec := json.NewDecoder(bytes.NewReader(v.Expected))
+			dec.DisallowUnknownFields()
+			if err := dec.Decode(exp); err != nil {
+				t.Fatalf("%s: an expected result this harness does not know: %v", v.ID, err)
+			}
+			if rec.MeetsExpected == nil {
+				t.Fatalf("%s: the vector has an expected result and the observation records no verdict on it", v.ID)
+			}
+		} else if rec.MeetsExpected != nil {
+			t.Fatalf("%s: meetsExpected is recorded for a vector with no expected result", v.ID)
+		}
+
 		var seen []string
 		for _, x := range variants {
 			answer := fixed
@@ -368,8 +457,10 @@ func TestTPNIL_BRC24LookupBoundaryRuntime(t *testing.T) {
 			if rec.Rejected == (status >= 200 && status < 300) {
 				t.Fatalf("%s under %s: recorded rejected=%v with HTTP %d", v.ID, x.name, rec.Rejected, status)
 			}
+			// An observation that records no question is one where the engine was
+			// not asked.
 			switch {
-			case rec.EngineAsked == nil && asked != nil && (rec.Rejected || len(rec.Body) == 0 && rec.ContentType == ""):
+			case rec.EngineAsked == nil && asked != nil:
 				t.Fatalf("%s under %s: the engine was asked %s %s; recorded as not asked", v.ID, x.name, asked.Service, asked.Query)
 			case rec.EngineAsked != nil:
 				if asked == nil {
@@ -388,6 +479,45 @@ func TestTPNIL_BRC24LookupBoundaryRuntime(t *testing.T) {
 			if len(rec.Body) > 0 && !sameJSON(body, rec.Body) {
 				t.Fatalf("%s under %s: body %s, recorded %s", v.ID, x.name, body, rec.Body)
 			}
+			if rec.BodyOutputs != nil {
+				// The answer's outputs with each BEEF in hex, and no member but
+				// beef and outputIndex on any of them.
+				var got struct {
+					Type    string `json:"type"`
+					Outputs []struct {
+						Beef        []byte `json:"-"`
+						BeefList    []int  `json:"beef"`
+						OutputIndex uint32 `json:"outputIndex"`
+					} `json:"outputs"`
+				}
+				dec := json.NewDecoder(bytes.NewReader(body))
+				if err := dec.Decode(&got); err != nil {
+					t.Fatalf("%s under %s: body: %v", v.ID, x.name, err)
+				}
+				var loose struct {
+					Outputs []map[string]json.RawMessage `json:"outputs"`
+				}
+				_ = json.Unmarshal(body, &loose)
+				outs := []hexOutput{}
+				for i, o := range got.Outputs {
+					b := make([]byte, len(o.BeefList))
+					for j, n := range o.BeefList {
+						b[j] = byte(n)
+					}
+					if len(loose.Outputs[i]) != 2 {
+						t.Fatalf("%s under %s: output %d has members other than beef and outputIndex", v.ID, x.name, i)
+					}
+					outs = append(outs, hexOutput{BeefHex: hex.EncodeToString(b), OutputIndex: o.OutputIndex})
+				}
+				if got.Type != "output-list" || !reflect.DeepEqual(outs, rec.BodyOutputs) {
+					t.Fatalf("%s under %s: the body's outputs are not the recorded ones: %s", v.ID, x.name, body)
+				}
+			}
+			if exp != nil {
+				if met := exp.meets(status < 200 || status >= 300, asked, body); met != *rec.MeetsExpected {
+					t.Fatalf("%s under %s: meets the expected result: %v, recorded %v", v.ID, x.name, met, *rec.MeetsExpected)
+				}
+			}
 			what := fmt.Sprintf("%s HTTP %d", x.name, status)
 			if asked != nil {
 				what += fmt.Sprintf(", engine asked %q %s", asked.Service, asked.Query)
@@ -399,10 +529,81 @@ func TestTPNIL_BRC24LookupBoundaryRuntime(t *testing.T) {
 			} else if rec.ContentType != "" {
 				what += ", " + contentType
 			}
+			if rec.BodyOutputs != nil {
+				what += fmt.Sprintf(", %d output(s) with the BEEF the service returned and no context", len(rec.BodyOutputs))
+			}
+			if exp != nil {
+				what += fmt.Sprintf(", meets the expected result: %v", *rec.MeetsExpected)
+			}
 			seen = append(seen, what)
 		}
 		t.Logf("BRC24 %s runtime: %s; matches the recorded go-overlay-services observation", v.ID, strings.Join(seen, "; "))
 		mark(v.ID)
+
+		// A vector that also records go-sdk's client: what the client sends, and
+		// what it decodes from this server and from the octet-stream answer
+		// recorded for overlay-express.
+		for _, o := range v.Observations {
+			if o.Implementation != "go-sdk-facilitator" {
+				continue
+			}
+			if o.Evidence != "runtime" {
+				t.Fatalf("%s: a go-sdk-facilitator observation that is not a runtime one", v.ID)
+			}
+			var q question
+			if err := json.Unmarshal([]byte(*v.Input.Body), &q); err != nil {
+				t.Fatalf("%s: request body: %v", v.ID, err)
+			}
+			var octetHex string
+			for _, other := range v.Observations {
+				if other.Implementation == "overlay-express" {
+					var r struct {
+						BodyHex string `json:"bodyHex"`
+					}
+					_ = json.Unmarshal(other.Result, &r)
+					octetHex = r.BodyHex
+				}
+			}
+			octet, err := hex.DecodeString(octetHex)
+			if err != nil || len(octet) == 0 {
+				t.Fatalf("%s: no bodyHex recorded for overlay-express", v.ID)
+			}
+			replay := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				w.Header().Set("Content-Type", "application/octet-stream")
+				_, _ = w.Write(octet)
+			}))
+			got := struct {
+				Sends   map[string]string    `json:"sends"`
+				Decoded map[string]hexAnswer `json:"decoded"`
+			}{Sends: map[string]string{}, Decoded: map[string]hexAnswer{}}
+			client := &recordingClient{}
+			f := &lookup.HTTPSOverlayLookupFacilitator{Client: client}
+			ask := &lookup.LookupQuestion{Service: q.Service, Query: q.Query}
+			for i, x := range variants {
+				x.eng.set(toAnswer(t, v.ID, v.Input.EngineAnswer), nil)
+				a, err := f.Lookup(context.Background(), x.base, ask)
+				if err != nil {
+					t.Fatalf("%s under %s: the go-sdk facilitator: %v", v.ID, x.name, err)
+				}
+				if i > 0 && !reflect.DeepEqual(toHexAnswer(a), got.Decoded["go-overlay-services"]) {
+					t.Fatalf("%s: the go-sdk facilitator decodes the two registrations' answers differently", v.ID)
+				}
+				got.Decoded["go-overlay-services"] = toHexAnswer(a)
+			}
+			a, err := f.Lookup(context.Background(), replay.URL, ask)
+			replay.Close()
+			if err != nil {
+				t.Fatalf("%s: the go-sdk facilitator on overlay-express's recorded octet-stream answer: %v", v.ID, err)
+			}
+			got.Decoded["overlay-express"] = toHexAnswer(a)
+			got.Sends["X-Aggregation"] = client.sent.Get("X-Aggregation")
+			gotJSON, _ := json.Marshal(got)
+			if !sameJSON(gotJSON, o.Result) {
+				t.Fatalf("%s: the go-sdk facilitator: %s, recorded %s", v.ID, gotJSON, o.Result)
+			}
+			t.Logf("BRC24 %s runtime: go-sdk's facilitator sends X-Aggregation: %s, and decodes go-overlay-services' JSON answer and overlay-express's recorded octet-stream answer (%d bytes) into %d and %d output(s); matches the recorded observation",
+				v.ID, got.Sends["X-Aggregation"], len(octet), len(got.Decoded["go-overlay-services"].Outputs), len(got.Decoded["overlay-express"].Outputs))
+		}
 	}
 
 	sort.Strings(want)

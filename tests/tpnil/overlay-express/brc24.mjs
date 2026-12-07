@@ -14,6 +14,8 @@
 // Copyright 2026 Lightweb Inc. Licensed under the Apache License, Version 2.0.
 
 import fs from 'node:fs';
+import path from 'node:path';
+import { createRequire } from 'node:module';
 import { isDeepStrictEqual } from 'node:util';
 import { startOverlayExpress, post } from './server.mjs';
 
@@ -35,6 +37,9 @@ const { pinned, port, asked, askedAtStart } = await startOverlayExpress({
   },
 }, fail);
 
+// The SDK the server under test runs with, to read the BEEF it returns.
+const { Beef } = createRequire(path.join(process.cwd(), 'package.json'))('@bsv/sdk');
+
 // The answer a vector gets when it states none: that of
 // brc24.response.output-list.
 const fixed = corpus.vectors.find(v => v.id === 'brc24.response.output-list')?.input.engineAnswer;
@@ -50,6 +55,50 @@ const engineAnswer = stated => ({
   ...(stated.outputs ? { outputs: stated.outputs.map(({ beefHex, ...rest }) => (beefHex ? { ...rest, beef: fromHex(beefHex) } : rest)) } : {}),
 });
 
+// Whether a result meets the vector's expected result: every member the
+// vector states must hold.
+function meets(id, expected, got) {
+  let all = true;
+  for (const [key, value] of Object.entries(expected)) {
+    if (key === 'rejected') all &&= value === got.rejected;
+    else if (key === 'engineAsked') all &&= isDeepStrictEqual(got.question, value);
+    else if (key === 'bodyContains') {
+      all &&= got.json !== undefined && got.json !== null && typeof got.json === 'object'
+        && Object.entries(value).every(([member, stated]) => isDeepStrictEqual(got.json[member], stated));
+    } else fail(`${id}: an expected member this harness does not know: ${key}`);
+  }
+  return all;
+}
+
+// The octet-stream answer as overlay-express lays it out. Every field is read;
+// the layout the vector records must be this one.
+const LAYOUT = ['count: varint', 'txid: 32 bytes, as displayed', 'outputIndex: varint', 'context length: varint', 'context bytes', 'one BEEF for every output'];
+function readOctetStream(id, bytes) {
+  let at = 0;
+  const varint = () => {
+    if (at >= bytes.length) fail(`${id}: the octet-stream answer ends inside a field`);
+    const first = bytes[at++];
+    if (first < 0xfd) return first;
+    const width = first === 0xfd ? 2 : first === 0xfe ? 4 : 8;
+    if (at + width > bytes.length) fail(`${id}: the octet-stream answer ends inside a field`);
+    const value = Number(bytes.readUIntLE(at, Math.min(width, 6)));
+    at += width;
+    return value;
+  };
+  const take = n => {
+    if (at + n > bytes.length) fail(`${id}: the octet-stream answer ends inside a field`);
+    at += n;
+    return bytes.subarray(at - n, at);
+  };
+  const outputs = [];
+  for (let n = varint(); n > 0; n--) {
+    outputs.push({ txid: take(32).toString('hex'), outputIndex: varint(), context: [...take(varint())] });
+  }
+  return { outputs, prefixHex: bytes.subarray(0, at).toString('hex'), beef: bytes.subarray(at) };
+}
+
+const KNOWN = ['httpStatus', 'rejected', 'engineAsked', 'meetsExpected', 'contentType', 'body', 'layout', 'prefixHex', 'beef', 'bodyHex'];
+
 console.log(`BRC24 overlay-express ${pinned.version} ${pinned.integrity}`);
 console.log(`BRC24 vectors ${corpus.id} ${corpus.version}`);
 let observed = 0;
@@ -59,13 +108,12 @@ for (const vector of corpus.vectors) {
   if (recorded.evidence !== 'runtime') fail(`${vector.id}: the recorded overlay-express observation is not a runtime one`);
   const want = recorded.result;
   for (const key of Object.keys(want)) {
-    if (!['httpStatus', 'rejected', 'engineAsked', 'contentType', 'body', 'layout', 'prefixHex', 'beefMagicHex'].includes(key)) {
-      fail(`${vector.id}: a recorded result member this harness does not know: ${key}`);
-    }
+    if (!KNOWN.includes(key)) fail(`${vector.id}: a recorded result member this harness does not know: ${key}`);
   }
   if (typeof vector.input.body !== 'string') fail(`${vector.id}: no request body`);
 
-  answer = engineAnswer(vector.input.engineAnswer ?? fixed);
+  const stated = vector.input.engineAnswer ?? fixed;
+  answer = engineAnswer(stated);
   refusal = vector.input.engineError ?? null;
   const before = questions.length;
   const response = await post(port, '/lookup', { 'content-type': 'application/json', ...(vector.input.headers ?? {}) }, vector.input.body, fail);
@@ -74,41 +122,63 @@ for (const vector of corpus.vectors) {
   if (asked.size > 0) fail(`${vector.id}: the request made the server call engine.${[...asked].join(', engine.')}`);
   if (questions.length > before + 1) fail(`${vector.id}: one request reached the engine more than once`);
   const question = questions.length > before ? questions[questions.length - 1] : null;
+  const accepted = response.status >= 200 && response.status < 300;
 
   if (response.status !== want.httpStatus) {
     fail(`${vector.id}: HTTP ${response.status} ${bytes.toString().slice(0, 200)}, recorded ${want.httpStatus}`);
   }
-  if (Boolean(want.rejected) === (response.status >= 200 && response.status < 300)) {
+  if (Boolean(want.rejected) === accepted) {
     fail(`${vector.id}: recorded rejected=${Boolean(want.rejected)} with HTTP ${response.status}`);
   }
-  // A rejection that records no question is one the engine never saw.
-  if (want.rejected && !('engineAsked' in want) && question !== null) {
-    fail(`${vector.id}: the engine was asked ${JSON.stringify(question)}; recorded as not asked`);
-  }
-  if ('engineAsked' in want && !isDeepStrictEqual(question, want.engineAsked)) {
-    fail(`${vector.id}: the engine was asked ${JSON.stringify(question)}, recorded ${JSON.stringify(want.engineAsked)}`);
+  // An observation that records no question is one where the engine was not
+  // asked.
+  if (!isDeepStrictEqual(question, 'engineAsked' in want ? want.engineAsked : null)) {
+    fail(`${vector.id}: the engine was ${question === null ? 'not asked' : `asked ${JSON.stringify(question)}`}, recorded ${'engineAsked' in want ? JSON.stringify(want.engineAsked) : 'as not asked'}`);
   }
   if ('contentType' in want && contentType !== want.contentType) {
     fail(`${vector.id}: content type ${contentType}, recorded ${want.contentType}`);
   }
+  let json;
+  if (contentType === 'application/json') {
+    try { json = JSON.parse(bytes.toString()); } catch { fail(`${vector.id}: the body is not JSON: ${bytes.toString().slice(0, 200)}`); }
+  }
   let shown = '';
   if ('body' in want) {
-    let body;
-    try { body = JSON.parse(bytes.toString()); } catch { fail(`${vector.id}: the body is not JSON: ${bytes.toString().slice(0, 200)}`); }
-    if (!isDeepStrictEqual(body, want.body)) fail(`${vector.id}: body ${JSON.stringify(body)}, recorded ${JSON.stringify(want.body)}`);
-    shown = `, body ${JSON.stringify(body)}`;
+    if (!isDeepStrictEqual(json, want.body)) fail(`${vector.id}: body ${bytes.toString().slice(0, 400)}, recorded ${JSON.stringify(want.body)}`);
+    shown = `, body ${JSON.stringify(json)}`;
   }
-  if ('prefixHex' in want) {
-    // The octet-stream answer: the recorded prefix (count, txid, output index,
-    // context), then one BEEF to the end of the body.
-    const hex = bytes.toString('hex');
-    if (!hex.startsWith(want.prefixHex)) fail(`${vector.id}: the body starts ${hex.slice(0, want.prefixHex.length)}, recorded ${want.prefixHex}`);
-    if (!hex.slice(want.prefixHex.length).startsWith(want.beefMagicHex)) {
-      fail(`${vector.id}: after the outputs comes ${hex.slice(want.prefixHex.length, want.prefixHex.length + 8)}, recorded ${want.beefMagicHex}`);
-    }
-    shown = `, ${bytes.length} bytes: ${want.prefixHex} then a BEEF of ${bytes.length - want.prefixHex.length / 2} bytes`;
+  if (contentType === 'application/octet-stream') {
+    // Read every field, then the BEEF with the server's own SDK, and compare
+    // each with what the vector's engine answer states.
+    for (const key of ['layout', 'prefixHex', 'beef', 'bodyHex']) if (!(key in want)) fail(`${vector.id}: an octet-stream answer needs a recorded ${key}`);
+    if (!isDeepStrictEqual(want.layout, LAYOUT)) fail(`${vector.id}: the recorded layout is not the one this harness reads`);
+    const read = readOctetStream(vector.id, bytes);
+    if (bytes.toString('hex') !== want.bodyHex) fail(`${vector.id}: the body is not the recorded bodyHex`);
+    if (read.prefixHex !== want.prefixHex) fail(`${vector.id}: the outputs are ${read.prefixHex}, recorded ${want.prefixHex}`);
+    const txid = vector.input.fixture?.txid;
+    const wantOutputs = stated.outputs.map(o => ({ txid, outputIndex: o.outputIndex, context: o.context ?? [] }));
+    if (!isDeepStrictEqual(read.outputs, wantOutputs)) fail(`${vector.id}: the outputs read ${JSON.stringify(read.outputs)}, the engine answered ${JSON.stringify(wantOutputs)}`);
+    let beef;
+    try { beef = Beef.fromBinary([...read.beef]); } catch (error) { fail(`${vector.id}: what follows the outputs is not one BEEF: ${error.message}`); }
+    const got = {
+      magicHex: read.beef.subarray(0, 4).toString('hex'),
+      containsFixtureTransaction: Boolean(beef.findTxid(txid)),
+      equalsServiceBytes: stated.outputs.length === 1 && read.beef.toString('hex') === stated.outputs[0].beefHex,
+    };
+    if (!isDeepStrictEqual(got, want.beef)) fail(`${vector.id}: the BEEF is ${JSON.stringify(got)}, recorded ${JSON.stringify(want.beef)}`);
+    shown = `, ${bytes.length} bytes: ${read.prefixHex} then a BEEF of ${read.beef.length} bytes ${JSON.stringify(got)}`;
+  } else if ('prefixHex' in want || 'beef' in want || 'layout' in want || 'bodyHex' in want) {
+    fail(`${vector.id}: an octet-stream answer is recorded; the content type is ${contentType}`);
+  }
+  if (vector.expected !== null && vector.expected !== undefined) {
+    const met = meets(vector.id, vector.expected, { rejected: !accepted, question, json });
+    if (met !== want.meetsExpected) fail(`${vector.id}: meets the expected result: ${met}, recorded ${want.meetsExpected}`);
+    shown += met ? '; meets the expected result' : '; does not meet the expected result';
+  } else if ('meetsExpected' in want) {
+    fail(`${vector.id}: meetsExpected is recorded for a vector with no expected result`);
   }
   console.log(`BRC24 ${vector.id} runtime overlay-express: HTTP ${response.status}${contentType ? ` ${contentType}` : ''}, engine ${question === null ? 'not asked' : `asked ${JSON.stringify(question)}`}${shown}`);
+  if (process.env.TPNIL_BRC24_SHOW_BODY && contentType === 'application/octet-stream') console.log(`BRC24 ${vector.id} bodyHex ${bytes.toString('hex')}`);
   observed++;
 }
 if (observed === 0) fail('the vectors record no overlay-express observation');

@@ -58,9 +58,14 @@ it to the route's callback. It does not show how a real engine builds that
 answer.
 
 BRC-24, for each vector: the HTTP status and content type, the question the
-engine was asked, and the answer on the wire. For the octet-stream answer it
-checks the outputs before the BEEF byte for byte and that a BEEF follows, not
-the BEEF's own bytes.
+engine was asked (or that it was not asked), and the answer on the wire. Where
+a vector states an expected result, the run works out whether the response
+meets it and requires the verdict the vector records. The octet-stream answer
+is read field by field and compared with the engine's answer; what follows
+the outputs is parsed as one BEEF with the server's own SDK and must hold the
+fixture transaction; and the whole body must equal the recorded bytes. The Go
+harness in [`../brc24`](../brc24) hands those recorded bytes to go-sdk's
+client.
 
 A result other than the recorded one fails the run.
 It needs Node.js 22 or later and network access for `npm ci`.
