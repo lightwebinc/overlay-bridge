@@ -31,6 +31,10 @@ const corpus = JSON.parse(fs.readFileSync(vectorsPath, 'utf8'));
 // The package under test, from this directory's node_modules, and what the
 // lock file says it is.
 const here = process.cwd();
+for (const file of ['package-lock.json', 'node_modules/@bsv/overlay-express/package.json']) {
+  if (!fs.existsSync(path.join(here, file))) fail(`${file} is not here: run from a version directory, after npm ci`);
+}
+process.on('uncaughtException', error => fail(`uncaught: ${error.message}`));
 const lock = JSON.parse(fs.readFileSync(path.join(here, 'package-lock.json'), 'utf8'));
 const pinned = lock.packages['node_modules/@bsv/overlay-express'];
 const installed = JSON.parse(fs.readFileSync(path.join(here, 'node_modules/@bsv/overlay-express/package.json'), 'utf8'));
@@ -45,10 +49,17 @@ const OverlayExpress = loaded.default?.default ?? loaded.default;
 const handed = [];
 const asked = new Set();
 let admittance = { tm_example_1: { outputsToAdmit: [0], coinsToRetain: [] } };
+// The route takes the engine's answer either as submit's return value or
+// through the callback submit is given; a response vector is sent both ways.
+let answerByCallback = false;
 const engine = new Proxy({
   managers: {},
   lookupServices: {},
-  async submit(tagged) { handed.push(tagged.topics); return admittance; },
+  async submit(tagged, onSteakReady) {
+    handed.push(tagged.topics);
+    if (answerByCallback) { onSteakReady(admittance); return undefined; }
+    return admittance;
+  },
 }, {
   get(target, key) {
     if (key in target) return target[key];
@@ -86,17 +97,35 @@ try {
   fail(`the server did not start: ${error.message}`);
 }
 console.log = say;
+// What the server asked of its engine while it started. A request that asks
+// the engine for anything but submit fails the run: "the engine was handed
+// nothing" must not rest on watching one method alone.
+const askedAtStart = [...asked].sort();
+asked.clear();
 
-async function submit(topicsHeader) {
+async function post(headers) {
+  // start() returns when it has asked to listen; allow the socket a moment.
+  for (let attempt = 0; ; attempt++) {
+    try {
+      return await fetch(`http://127.0.0.1:${port}/submit`, {
+        method: 'POST', headers: { 'content-type': 'application/octet-stream', ...headers }, body: new Uint8Array([0]),
+      });
+    } catch (error) {
+      if (attempt >= 20) fail(`the server does not answer on its port: ${error.message}`);
+      await new Promise(resolve => setTimeout(resolve, 100));
+    }
+  }
+}
+
+async function submit(header, topicsHeader) {
+  if (String(header).toLowerCase() !== 'x-topics') fail(`a vector names the header ${header}; this harness knows X-Topics`);
   const before = handed.length;
-  const response = await fetch(`http://127.0.0.1:${port}/submit`, {
-    method: 'POST',
-    headers: { 'content-type': 'application/octet-stream', 'x-topics': topicsHeader },
-    body: new Uint8Array([0]),
-  });
+  const response = await post({ [header]: topicsHeader });
   const text = await response.text();
   let body;
   try { body = JSON.parse(text); } catch { body = text; }
+  if (asked.size > 0) fail(`the request made the server call engine.${[...asked].join(', engine.')}`);
+  if (handed.length > before + 1) fail('one request reached the engine more than once');
   return { status: response.status, body, topics: handed.length > before ? handed[handed.length - 1] : null };
 }
 
@@ -109,23 +138,28 @@ for (const vector of corpus.vectors) {
   const want = recorded.result;
   let got;
   if ('body' in want) {
-    // A response vector: the engine answers the vector's admittance.
+    // A response vector: the engine answers the vector's admittance, and the
+    // observation is what the route puts on the wire around it.
     const fixed = admittance;
     admittance = vector.input.admittance;
-    got = await submit('["tm_example_1"]');
-    admittance = fixed;
-    if (got.status !== 200 || !isDeepStrictEqual(got.body, want.body)) {
-      fail(`${vector.id}: HTTP ${got.status} ${JSON.stringify(got.body)}, recorded body ${JSON.stringify(want.body)}`);
+    for (const byCallback of [false, true]) {
+      answerByCallback = byCallback;
+      got = await submit('X-Topics', '["tm_example_1"]');
+      if (got.status !== 200 || !isDeepStrictEqual(got.body, want.body)) {
+        fail(`${vector.id}: HTTP ${got.status} ${JSON.stringify(got.body)}, recorded body ${JSON.stringify(want.body)}`);
+      }
     }
-    console.log(`BRC22 ${vector.id} runtime overlay-express: HTTP 200, body ${JSON.stringify(got.body)}`);
+    answerByCallback = false;
+    admittance = fixed;
+    console.log(`BRC22 ${vector.id} runtime overlay-express: HTTP 200, the engine's answer is the response body, unwrapped: ${JSON.stringify(got.body)}`);
   } else if ('topics' in want) {
-    got = await submit(vector.input.value);
+    got = await submit(vector.input.header, vector.input.value);
     if (got.status !== 200 || !isDeepStrictEqual(got.topics, want.topics)) {
       fail(`${vector.id}: HTTP ${got.status}, engine handed ${JSON.stringify(got.topics)}, recorded ${JSON.stringify(want.topics)}`);
     }
     console.log(`BRC22 ${vector.id} runtime overlay-express: HTTP 200, engine handed ${JSON.stringify(got.topics)}`);
   } else if ('rejected' in want) {
-    got = await submit(vector.input.value);
+    got = await submit(vector.input.header, vector.input.value);
     const message = typeof got.body === 'object' && got.body !== null ? String(got.body.message) : String(got.body);
     if (got.status < 400 || got.status > 499 || got.topics !== null || !message.startsWith(want.rejected)) {
       fail(`${vector.id}: HTTP ${got.status} ${JSON.stringify(got.body)}, engine handed ${JSON.stringify(got.topics)}, recorded a rejection "${want.rejected}"`);
@@ -137,6 +171,7 @@ for (const vector of corpus.vectors) {
   observed++;
 }
 if (observed === 0) fail('the vectors record no overlay-express observation');
-console.log(`BRC22 engine methods the server called while starting, answered with nothing: ${[...asked].sort().join(', ') || 'none'}`);
+console.log(`BRC22 engine methods the server called while starting, answered with nothing: ${askedAtStart.join(', ') || 'none'}`);
+console.log('BRC22 engine methods the server called while handling a request: submit alone');
 console.log(`BRC22 runtime: ${observed} vectors observed through overlay-express ${pinned.version}'s HTTP route, each as recorded`);
 process.exit(0);
