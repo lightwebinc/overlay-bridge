@@ -71,7 +71,7 @@ func headerProfile(c config) (*chain.Params, error) {
 		}
 		return nil, errors.New("-header-source needs -header-network (main, test, or a profile's path) unless -header-min-bits is 0x207fffff, a regression-test chain")
 	}
-	data, err := os.ReadFile(c.headerNetwork)
+	data, err := os.ReadFile(c.headerNetwork) //nolint:gosec // the operator's file
 	if err != nil {
 		return nil, fmt.Errorf("-header-network is main, test, or a profile's path: %w", err)
 	}
