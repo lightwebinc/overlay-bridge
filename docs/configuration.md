@@ -207,7 +207,10 @@ shadow metrics. The feed and the facade route alike.
 | `-header-window` | `0` (unbounded) | retained height window |
 | `-header-warm` | `2016` | heights ending at the anchor whose roots are loaded from the anchor at startup, before the lanes open; `0` = off |
 | `-header-warm-workers` | `8` | concurrent anchor reads during the warm-up |
-| `-header-warm-timeout` | `1m` | ceiling on the warm-up; the bridge then starts with what it loaded |
+| `-header-warm-timeout` | `1m` | ceiling on the warm-up; the bridge then starts with what it loaded. With `-header-source`: the ceiling on catching up before the lanes open |
+| `-header-source` | none | keep the **whole chain**, every header checked by this process: a comma list of `kind=URL`, kinds `chaintracks` (a chaintracks v2 base: a `bheaderd`, another bridge run this way, a broadcaster) and `bulk` (a folder of header files). See [The whole chain](#the-whole-chain) |
+| `-header-dir` | none | with `-header-source`: the directory the chain is kept in, so it survives a restart. Empty keeps it in memory |
+| `-header-network` | none | with `-header-source`: `main`, `test`, or the path of a private chain's profile. Empty is a regression-test chain when `-header-min-bits` is `0x207fffff`, and an error otherwise |
 
 `-header-min-bits` is the security-relevant one. A header carries the target it
 claims to meet, so checking it only against itself is a check the sender writes
@@ -242,6 +245,50 @@ the startup anchor, `fallback` above it, so it does not flatter
 whether the lane rather than a third party is feeding verification. Only
 `fallback` means the lane missed a height it should have carried; see
 [provenance](header-feeder.md#provenance-is-counted).
+
+### The whole chain
+
+Without `-header-source` the bridge keeps a tail: it starts at the anchor's
+tip, takes what the lane delivers from there, and asks the anchor for every
+root below. That is everything above this heading. With `-header-source` it
+keeps the whole chain instead, on the tracker of
+[bheader](https://github.com/lightwebinc/bheader):
+
+| | A tail (`-header-anchor`) | The whole chain (`-header-source`) |
+| --- | --- | --- |
+| What is checked | a header's work against `-header-min-bits` and its own target | every rule the network holds a header to: the work, the difficulty rule, the checkpoints, the time |
+| A root the lane did not carry | the anchor's answer, taken as given | from a header this process fetched and checked itself |
+| The lane | the chain | one source among those given; like them it only proposes |
+| A gap in the lane | re-anchored: the anchor names the missing parent | filled by a source, header by header, each checked |
+| Competing headers | the greater height wins | the most cumulative work wins |
+| A restart | starts again at the anchor's tip, in memory | with `-header-dir`, the chain is read from disk and checked again; the sources bring what was missed |
+| The read API | `/v1/tip`, `/v1/root/{height}`, `/v1/header/{hash}`, two chaintracks routes | the same, and the rest of chaintracks v2 with its event streams and the routes a BRC-100 wallet's chain tracker calls |
+| "Cannot say" | not told apart from "not found" | `503` while the chain has not passed its last checkpoint or its storage failed; `404` only for a header the chain does not have |
+| `overlay_bridge_tracker_roots_total` | `lane`, `history`, `fallback`, `miss` | `chain`, `miss` |
+
+`-header-anchor`, `-header-window` and `-header-warm` are not used then: the
+anchor is asked for nothing. `/healthz` on the read API answers JSON, not
+`ok`. A storage failure stops the bridge, so that whatever runs it starts it
+again on a chain it reads and checks afresh.
+
+The network is `-header-network`. A regression-test chain needs no flag: with
+the default `-header-min-bits 0x207fffff` the profile is the standard
+regression-test genesis, no difficulty rule, and that floor, under the name
+`regtest`. On `main` and `test` the network's own rules are stricter than
+any floor, and `-header-min-bits` is not read. Any other private chain is a
+[profile file](https://github.com/lightwebinc/bheader/blob/main/docs/operations.md#a-private-chain).
+
+```sh
+overlay-bridge ... \
+  -header-source  'chaintracks=http://192.0.2.10:8090/chaintracks/v2' \
+  -header-dir     /var/lib/overlay-bridge/headers \
+  -header-network main
+```
+
+Before the lanes open the bridge waits, up to `-header-warm-timeout`, until
+the chain has what a source says there is; past that it starts with what it
+has and the sources go on. The lane's own offers are counted beside the
+other sources' at `/v1/sources` on the read API, by what became of them.
 
 ## Publishing
 

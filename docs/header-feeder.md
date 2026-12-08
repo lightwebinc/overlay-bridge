@@ -91,6 +91,20 @@ The split is by height alone, decided in one comparison:
 header received on the lane, and both `history` and `fallback` answer
 `known: false`.
 
+## The whole chain, kept across a restart
+
+With `-header-source` the bridge keeps the whole chain on the
+[bheader](https://github.com/lightwebinc/bheader) tracker instead of a tail
+from an anchor: the lane becomes one source that only proposes, every header
+is held to the network's rules before it is stored, and with `-header-dir`
+the chain is on disk and checked again at every start. Nothing is asked of
+an anchor, so there is no `history` and no `fallback`: every root answered
+is booked `chain`. See
+[configuration](configuration.md#the-whole-chain).
+
+The section below is the earlier design for a tail, kept for the bridges
+that run one.
+
 ## Not built: keeping the lane's headers across a restart
 
 Every restart turns the lane's own record into anchor answers: the store

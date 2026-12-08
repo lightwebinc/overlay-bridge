@@ -38,6 +38,9 @@ type API struct {
 	Listen []string
 	// Store answers every route.
 	Store *Store
+	// Routes, when set, answers every route in place of Store: the handler
+	// of a Full.
+	Routes http.Handler
 	// ChaintracksPrefix overrides DefaultChaintracksPrefix.
 	ChaintracksPrefix string
 	Log               *slog.Logger
@@ -57,6 +60,9 @@ func (a *API) Listening() bool { return a.listening.Load() }
 
 // Handler builds the mux.
 func (a *API) Handler() http.Handler {
+	if a.Routes != nil {
+		return a.Routes
+	}
 	mux := http.NewServeMux()
 
 	// ---- native shape

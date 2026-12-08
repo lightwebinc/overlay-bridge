@@ -1,0 +1,194 @@
+package headers
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"log/slog"
+	"net/http"
+	"strings"
+	"sync/atomic"
+
+	"github.com/bsv-blockchain/go-sdk/chainhash"
+	"github.com/bsv-blockchain/go-sdk/transaction/chaintracker"
+	"github.com/lightwebinc/bheader/api"
+	"github.com/lightwebinc/bheader/chain"
+	"github.com/lightwebinc/bheader/tracker"
+)
+
+// LaneSource is the name the header lane has among a Full's sources.
+const LaneSource = "lane"
+
+// regtestGenesis is the header at height 0 of a regression-test chain.
+const regtestGenesis = "0100000000000000000000000000000000000000000000000000000000000000000000003ba3edfd7a7b12b27ac72c3e67768f617fc81bc3888a51323a9fb8aa4b1e5e4adae5494dffff7f2002000000"
+
+// Regtest is the profile of a regression-test chain: the standard genesis,
+// no difficulty rule, and no target easier than the network's limit. It is
+// named regtest because a wallet's chain tracker client checks that name.
+func Regtest() *chain.Params {
+	p, err := chain.Custom([]byte(`{"name": "regtest", "genesis": "` + regtestGenesis + `", "pow_limit": "207fffff", "min_bits": "207fffff"}`))
+	if err != nil {
+		panic(err)
+	}
+	return p
+}
+
+// FullOptions configures a Full.
+type FullOptions struct {
+	// Params is the network. Required.
+	Params *chain.Params
+	// Dir is where the headers are kept. Empty keeps them in memory, and
+	// they are fetched again at the next start.
+	Dir string
+	Log *slog.Logger
+}
+
+// Full is the whole header chain, from the network's first header, held to
+// every rule the network holds a header to: its work, the difficulty rule,
+// the checkpoints, its time. Where a Store is a tail that begins at an
+// anchor and asks the anchor for everything the lane did not carry, a Full
+// asks nobody: every root it answers is from a header it checked itself.
+//
+// The header lane is one of its sources and, like the others, only
+// proposes. A header the lane delivers is offered to the chain and stored
+// only when it passes; one that does not is counted and never stored. The
+// other sources (a chaintracks service, bulk files) bring the history the
+// lane never carried and the headers it missed while the bridge was down.
+//
+// With Dir set the chain is on disk, checked again at every start, so a
+// restart does not turn the host's own record into someone else's.
+type Full struct {
+	t *tracker.Tracker
+
+	observed, rejected, orphaned atomic.Uint64
+	answered, misses             atomic.Uint64
+}
+
+var _ chaintracker.ChainTracker = (*Full)(nil)
+
+// NewFull opens the chain, loading and checking what Dir holds.
+func NewFull(o FullOptions) (*Full, error) {
+	if o.Params == nil {
+		return nil, errors.New("headers: a network profile is required")
+	}
+	t, err := tracker.New(tracker.Options{Params: o.Params, Dir: o.Dir, Log: o.Log})
+	if err != nil {
+		return nil, err
+	}
+	return &Full{t: t}, nil
+}
+
+// Tracker is the chain itself, for the sources that feed it.
+func (f *Full) Tracker() *tracker.Tracker { return f.t }
+
+// Close releases the directory.
+func (f *Full) Close() error { return f.t.Close() }
+
+// Handle consumes one header off the lane. It satisfies lanes.Handler for
+// objfmt.ClassBlockHeader.
+//
+// A header that breaks a rule is refused with ErrProofOfWork, as a Store
+// refuses one, so the lane counts it as rejected. A header whose parent is
+// not held yet is not an error: the lane is a live tail, and the header
+// comes again from a source that has its parent. A storage failure is
+// returned as it is; the bridge stops and is started again.
+func (f *Full) Handle(_ context.Context, hdr []byte) error {
+	if len(hdr) != Size {
+		f.rejected.Add(1)
+		return ErrHeaderSize
+	}
+	_, err := f.t.Offer(chain.Header(hdr), LaneSource)
+	switch {
+	case err == nil:
+		f.observed.Add(1)
+		return nil
+	case errors.Is(err, tracker.ErrStorage):
+		return err
+	case errors.Is(err, tracker.ErrOrphan), errors.Is(err, tracker.ErrDeep), errors.Is(err, tracker.ErrFull):
+		f.orphaned.Add(1)
+		return nil
+	}
+	f.rejected.Add(1)
+	return fmt.Errorf("%w: %s", ErrProofOfWork, tracker.Reason(err))
+}
+
+// IsValidRootForHeight reports whether root is the merkle root the chain
+// holds at height. While the chain cannot say (it has not passed its last
+// checkpoint, or storage failed) the answer is an error, never false: an
+// outage is not a forged proof.
+func (f *Full) IsValidRootForHeight(_ context.Context, root *chainhash.Hash, height uint32) (bool, error) {
+	if root == nil {
+		return false, nil
+	}
+	ok, err := f.t.Verify(chain.Hash(*root), height)
+	if err != nil {
+		f.misses.Add(1)
+		return false, err
+	}
+	if _, held := f.t.ByHeight(height); held {
+		f.answered.Add(1)
+	} else {
+		f.misses.Add(1)
+	}
+	return ok, nil
+}
+
+// CurrentHeight is the tip's height.
+func (f *Full) CurrentHeight(context.Context) (uint32, error) { return f.t.Tip().Height, nil }
+
+// Stats is the chain's counters in a Store's terms. Replaced counts the
+// headers kept on branches and the changes of the best chain. Every root
+// answered is the chain's own (FromChain); FromLane, FromHistory and
+// FromFallback stay zero, because nothing is asked of an anchor.
+func (f *Full) Stats() Stats {
+	st := f.t.Stats()
+	lane := st.Sources[LaneSource]
+	return Stats{
+		Observed:  f.observed.Load(),
+		Rejected:  f.rejected.Load(),
+		Orphaned:  f.orphaned.Load(),
+		Replaced:  lane.Branched + st.Reorgs,
+		TipHeight: st.Tip.Height,
+		Heights:   int(st.Tip.Height) + 1,
+		FromChain: f.answered.Load(),
+		Misses:    f.misses.Load(),
+	}
+}
+
+// WarmStats is a finished warm-up of nothing: a Full has no anchor to warm
+// from.
+func (f *Full) WarmStats() WarmStats { return WarmStats{Done: true} }
+
+// Handler is the read API over the chain: the native /v1 routes a Store
+// serves, the chaintracks v2 routes with their event streams, and the
+// routes a wallet's chain tracker setting calls. It keeps "this chain has
+// no such header" (404) apart from "this tracker cannot say" (503).
+func (f *Full) Handler(version string) http.Handler {
+	next := (&api.Server{Tracker: f.t, Version: version}).Handler()
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if !strings.Contains(r.URL.Path, "/root/") && !strings.Contains(r.URL.Path, "/header/") {
+			next.ServeHTTP(w, r)
+			return
+		}
+		rec := &statusWriter{ResponseWriter: w}
+		next.ServeHTTP(rec, r)
+		if rec.code == 0 || rec.code == http.StatusOK {
+			f.answered.Add(1)
+		} else {
+			f.misses.Add(1)
+		}
+	})
+}
+
+type statusWriter struct {
+	http.ResponseWriter
+	code int
+}
+
+func (s *statusWriter) WriteHeader(code int) {
+	s.code = code
+	s.ResponseWriter.WriteHeader(code)
+}
+
+// Unwrap lets a route reach the connection's deadlines through this writer.
+func (s *statusWriter) Unwrap() http.ResponseWriter { return s.ResponseWriter }

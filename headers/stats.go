@@ -38,6 +38,10 @@ type Stats struct {
 	// should have carried (a gap, a re-anchored parent, a lane that stopped):
 	// the posture change. Misses: no answer.
 	FromLane, FromHistory, FromFallback, Misses uint64
+	// FromChain counts roots answered by a Full: a header of the whole chain
+	// this host checked itself, whichever source proposed it. A Store never
+	// counts here.
+	FromChain uint64
 }
 
 // Stats returns a counter snapshot.
