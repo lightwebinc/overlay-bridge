@@ -583,6 +583,16 @@ func (c config) validate() error {
 	if c.headerSource != "" && c.headerNetwork == "" {
 		return errors.New("-header-source needs -header-network: main, test, regtest, or the path of a private chain's profile")
 	}
+	if c.headerSource != "" {
+		// Said here, before anything is started: a mistyped network or
+		// source costs no topic wait and leaves nothing behind.
+		if _, err := headerProfile(c); err != nil {
+			return err
+		}
+		if _, err := headerSources(c.headerSource); err != nil {
+			return err
+		}
+	}
 	if c.headerSource == "" && (c.headerDir != "" || c.headerNetwork != "") {
 		return errors.New("-header-dir and -header-network need -header-source: without it the bridge keeps a tail from -header-anchor, in memory")
 	}

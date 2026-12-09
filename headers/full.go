@@ -62,6 +62,8 @@ type Full struct {
 
 	// hold is set while the chain is known to be behind its sources.
 	hold atomic.Bool
+	// claimed is the height the followed sources say the chain goes to.
+	claimed atomic.Uint32
 
 	observed, rejected, orphaned atomic.Uint64
 	answered, misses             atomic.Uint64
@@ -90,6 +92,40 @@ var ErrBehind = errors.New("headers: the chain has not caught up with its source
 // would be a wrong answer there: while held, the read API answers 503 and
 // IsValidRootForHeight an error. Headers are taken as ever.
 func (f *Full) Hold(on bool) { f.hold.Store(on) }
+
+// NearTip is how close to the tip a root that does not match is "not yet"
+// and not "no": at the tip and the block below it the chain may hold a
+// header a competing branch is about to replace, so a root asked there and
+// not found is left to be asked again.
+const NearTip = 2
+
+// ErrNotYet is the answer to a root the chain cannot refuse yet: its height
+// is above the tip, or within NearTip of it and the root is not the one
+// held. It is an error, never false, so a block the chain is about to take
+// is not read as a forged proof. errors.As finds its NotYet method.
+var ErrNotYet error = notYet{}
+
+type notYet struct{}
+
+func (notYet) Error() string {
+	return "headers: the chain does not hold that height for certain yet"
+}
+
+// NotYet marks the error for a verifier that keeps "not yet" apart from a
+// tracker that failed.
+func (notYet) NotYet() bool { return true }
+
+// SetClaimed records the height the followed sources claim, for Gate.
+func (f *Full) SetClaimed(h uint32) { f.claimed.Store(h) }
+
+// Gate reports whether the chain is held behind its sources, and how many
+// blocks the followed sources claim above the tip.
+func (f *Full) Gate() (held bool, lag uint32) {
+	if c, tip := f.claimed.Load(), f.t.Tip().Height; c > tip {
+		lag = c - tip
+	}
+	return f.hold.Load(), lag
+}
 
 // Tracker is the chain itself, for the sources that feed it.
 func (f *Full) Tracker() *tracker.Tracker { return f.t }
@@ -128,7 +164,9 @@ func (f *Full) Handle(_ context.Context, hdr []byte) error {
 // IsValidRootForHeight reports whether root is the merkle root the chain
 // holds at height. While the chain cannot say (it has not passed its last
 // checkpoint, or storage failed) the answer is an error, never false: an
-// outage is not a forged proof.
+// outage is not a forged proof. A root that does not match above the tip, or
+// within NearTip of it, is ErrNotYet: the tip is read before the root, so a
+// header that arrives in between cannot turn "not yet" into "no".
 func (f *Full) IsValidRootForHeight(_ context.Context, root *chainhash.Hash, height uint32) (bool, error) {
 	if root == nil {
 		return false, nil
@@ -137,10 +175,15 @@ func (f *Full) IsValidRootForHeight(_ context.Context, root *chainhash.Hash, hei
 		f.misses.Add(1)
 		return false, ErrBehind
 	}
+	tip := f.t.Tip().Height
 	ok, err := f.t.Verify(chain.Hash(*root), height)
 	if err != nil {
 		f.misses.Add(1)
 		return false, err
+	}
+	if !ok && uint64(height)+NearTip > uint64(tip) {
+		f.misses.Add(1)
+		return false, ErrNotYet
 	}
 	if _, held := f.t.ByHeight(height); held {
 		f.answered.Add(1)

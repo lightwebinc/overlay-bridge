@@ -17,6 +17,7 @@ import (
 
 	"github.com/bsv-blockchain/go-sdk/chainhash"
 	"github.com/lightwebinc/bheader/chain"
+	"github.com/lightwebinc/bheader/tracker"
 	"github.com/lightwebinc/overlay-bridge/headers"
 	"github.com/lightwebinc/teranode-bridge/lanes"
 )
@@ -397,5 +398,166 @@ func TestLaneAndReadsTogether(t *testing.T) {
 	wg.Wait()
 	if h, _ := hc.tracker.CurrentHeight(ctx); h != uint32(len(hs)) {
 		t.Fatalf("height %d, want %d", h, len(hs))
+	}
+}
+
+// A claim nothing backs is set aside once the tip has stood still under it
+// for claimStale, and counts again when the chain reaches it.
+func TestGateSetsAsideAClaimNothingBacks(t *testing.T) {
+	now := time.Unix(1_700_000_000, 0)
+	g := newGate(now)
+	st := func(tip uint32, claims map[string]uint32) tracker.Stats {
+		s := tracker.Stats{Ready: true, Sources: map[string]tracker.SourceStats{}}
+		s.Tip.Height = tip
+		for n, c := range claims {
+			s.Sources[n] = tracker.SourceStats{Claimed: c}
+		}
+		s.Sources["chaintracks-3"] = tracker.SourceStats{Claimed: 99, Err: "down"}
+		s.Sources["bulk"] = tracker.SourceStats{Claimed: 1 << 30}
+		return s
+	}
+	claims := map[string]uint32{"chaintracks": 10, "chaintracks-2": 1_000_000_000}
+	claimed, by, dropped, failed := g.read(st(10, claims), now)
+	if claimed != 1_000_000_000 || by != "chaintracks-2" || len(dropped) != 0 || len(failed) != 1 {
+		t.Fatalf("at first: %d %q %v %v", claimed, by, dropped, failed)
+	}
+	// The tip moves: the clock starts again.
+	now = now.Add(claimStale - time.Second)
+	g.read(st(11, map[string]uint32{"chaintracks": 11, "chaintracks-2": 1_000_000_000}), now)
+	now = now.Add(claimStale - time.Second)
+	if claimed, _, dropped, _ = g.read(st(11, map[string]uint32{"chaintracks": 11, "chaintracks-2": 1_000_000_000}), now); claimed != 1_000_000_000 || len(dropped) != 0 {
+		t.Fatalf("before the time is up: %d %v", claimed, dropped)
+	}
+	now = now.Add(2 * time.Second)
+	claimed, by, dropped, _ = g.read(st(11, map[string]uint32{"chaintracks": 11, "chaintracks-2": 1_000_000_001}), now)
+	if claimed != 11 || by != "chaintracks" || len(dropped) != 1 || !strings.Contains(dropped[0], "chaintracks-2") {
+		t.Fatalf("set aside: %d %q %v", claimed, by, dropped)
+	}
+	// It stays aside whatever it claims next, and is said once.
+	if claimed, _, dropped, _ = g.read(st(12, map[string]uint32{"chaintracks": 12, "chaintracks-2": 1_000_000_002}), now.Add(time.Second)); claimed != 12 || len(dropped) != 0 {
+		t.Fatalf("still aside: %d %v", claimed, dropped)
+	}
+	// A claim the chain reached counts again.
+	if claimed, by, _, _ = g.read(st(12, map[string]uint32{"chaintracks": 12, "chaintracks-2": 12}), now.Add(2*time.Second)); claimed != 12 || len(g.aside) != 0 {
+		t.Fatalf("back: %d %q %v", claimed, by, g.aside)
+	}
+}
+
+// A source claiming a height no header backs does not keep the bridge shut
+// for good: its claim is set aside and the chain answers from what it holds.
+func TestBuildFullOpensPastAClaimNothingBacks(t *testing.T) {
+	old, oldWarn := claimStale, gateWarnEvery
+	claimStale, gateWarnEvery = 300*time.Millisecond, 50*time.Millisecond
+	defer func() { claimStale, gateWarnEvery = old, oldWarn }()
+	g := headers.Regtest().Genesis
+	up, err := headers.NewFull(headers.FullOptions{Params: headers.Regtest()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = up.Close() }()
+	for _, h := range regtest(t, g, 6) {
+		if err := up.Handle(context.Background(), h); err != nil {
+			t.Fatal(err)
+		}
+	}
+	inner := up.Handler("test")
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/chaintracks/v2/height" {
+			_, _ = w.Write([]byte(`{"height":1000000000}`))
+			return
+		}
+		inner.ServeHTTP(w, r)
+	}))
+	defer srv.Close()
+	c := config{headerSource: "chaintracks=" + srv.URL + "/chaintracks/v2", headerNetwork: "regtest", headerWarmTimeout: 100 * time.Millisecond}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	hc, err := buildHeaders(ctx, c, quiet())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer hc.close()
+	status := func(path string) int {
+		rec := httptest.NewRecorder()
+		hc.routes.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, path, nil))
+		return rec.Code
+	}
+	if got := status("/healthz"); got != http.StatusServiceUnavailable {
+		t.Fatalf("while the claim stands: %d", got)
+	}
+	gs := hc.stats.(interface{ Gate() (bool, uint32) })
+	if held, lag := gs.Gate(); !held || lag == 0 {
+		t.Fatalf("gate while held: %v %d", held, lag)
+	}
+	deadline := time.Now().Add(10 * time.Second)
+	for status("/healthz") != http.StatusOK {
+		if time.Now().After(deadline) {
+			t.Fatal("a claim nothing backs kept the bridge shut")
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	if got := status("/v1/root/6"); got != http.StatusOK {
+		t.Errorf("a held root: %d", got)
+	}
+	if held, lag := gs.Gate(); held || lag != 0 {
+		t.Errorf("gate once open: %v %d", held, lag)
+	}
+}
+
+// A mistyped network or source is refused with the flags, before anything
+// is started.
+func TestHeaderFlagsAreCheckedWithTheRest(t *testing.T) {
+	for _, c := range []config{
+		{mode: "sink", headerSource: "chaintracks=http://192.0.2.1/v2", headerNetwork: "mian"},
+		{mode: "sink", headerSource: "chaintracks=http://192.0.2.1/v2", headerNetwork: "/nonexistent/profile.json"},
+		{mode: "sink", headerSource: "bulk=https://bulk.example.net/h", headerNetwork: "main"},
+		{mode: "sink", headerSource: "p2p=http://192.0.2.1", headerNetwork: "main"},
+		{mode: "sink", headerSource: "chaintracks=192.0.2.1", headerNetwork: "main"},
+	} {
+		if err := c.validate(); err == nil || !strings.Contains(err.Error(), "-header-") {
+			t.Errorf("%s / %s: %v", c.headerSource, c.headerNetwork, err)
+		}
+	}
+	if err := (config{mode: "sink", headerSource: "chaintracks=http://192.0.2.1/v2", headerNetwork: "regtest"}).validate(); err != nil {
+		t.Errorf("a good pair: %v", err)
+	}
+}
+
+type stopper struct {
+	runs chan struct{}
+}
+
+func (s *stopper) Name() string { return "chaintracks" }
+func (s *stopper) Run(context.Context, *tracker.Tracker) error {
+	s.runs <- struct{}{}
+	return errors.New("gave up")
+}
+
+// A followed source that stops is started again, and says why meanwhile.
+func TestAStoppedSourceIsStartedAgain(t *testing.T) {
+	full, err := headers.NewFull(headers.FullOptions{Params: headers.Regtest()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = full.Close() }()
+	ctx, cancel := context.WithCancel(context.Background())
+	s := &stopper{runs: make(chan struct{}, 4)}
+	done := make(chan struct{})
+	go func() { runSource(ctx, s, full.Tracker(), quiet()); close(done) }()
+	for range 2 {
+		select {
+		case <-s.runs:
+		case <-time.After(10 * time.Second):
+			t.Fatal("the source was not started again")
+		}
+	}
+	if e := full.Tracker().Stats().Sources["chaintracks"].Err; !strings.Contains(e, "gave up") {
+		t.Errorf("the source's error: %q", e)
+	}
+	cancel()
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the source outlived the bridge")
 	}
 }

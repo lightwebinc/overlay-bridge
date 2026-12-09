@@ -102,11 +102,21 @@ func TestFullTakesTheLaneAndAnswers(t *testing.T) {
 	if ok, err := f.IsValidRootForHeight(ctx, rootOf(hs[2]), 3); err != nil || !ok {
 		t.Fatalf("the root at 3: %v, %v", ok, err)
 	}
-	if ok, err := f.IsValidRootForHeight(ctx, rootOf(hs[2]), 4); err != nil || ok {
-		t.Fatalf("another height's root: %v, %v", ok, err)
+	if ok, err := f.IsValidRootForHeight(ctx, rootOf(hs[3]), 3); err != nil || ok {
+		t.Fatalf("another height's root, below the tip: %v, %v", ok, err)
 	}
-	if ok, err := f.IsValidRootForHeight(ctx, rootOf(hs[2]), 99); err != nil || ok {
-		t.Fatalf("a height not held: %v, %v", ok, err)
+	// At the tip and the block below it a root that does not match may be
+	// a branch about to win; above the tip the header has not come. Neither
+	// is a refusal.
+	for _, h := range []uint32{4, 5, 6, 99} {
+		ok, err := f.IsValidRootForHeight(ctx, rootOf(hs[2]), h)
+		var ny interface{ NotYet() bool }
+		if ok || !errors.Is(err, ErrNotYet) || !errors.As(err, &ny) || !ny.NotYet() {
+			t.Fatalf("a root that does not match at %d: %v, %v", h, ok, err)
+		}
+	}
+	if ok, err := f.IsValidRootForHeight(ctx, rootOf(hs[4]), 5); err != nil || !ok {
+		t.Fatalf("the tip's own root: %v, %v", ok, err)
 	}
 
 	srv := httptest.NewServer((&API{Routes: f.Handler("test")}).Handler())
@@ -150,7 +160,7 @@ func TestFullTakesTheLaneAndAnswers(t *testing.T) {
 	f.Hold(false)
 
 	st := f.Stats()
-	if st.Observed != 6 || st.Rejected != 0 || st.TipHeight != 5 || st.FromChain != 5 || st.Misses != 6 || st.FromLane != 0 || st.FromFallback != 0 {
+	if st.Observed != 6 || st.Rejected != 0 || st.TipHeight != 5 || st.FromChain != 6 || st.Misses != 9 || st.FromLane != 0 || st.FromFallback != 0 {
 		t.Fatalf("stats %+v", st)
 	}
 }
@@ -252,6 +262,46 @@ func TestFullFollowsTheMostWork(t *testing.T) {
 	}
 	if st := f.Stats(); st.Replaced == 0 {
 		t.Fatalf("a branch and a change of chain are counted: %+v", st)
+	}
+}
+
+// A proof for the block a competing branch holds at the tip is not refused:
+// the chain says "not yet", and answers yes once that branch has won.
+func TestFullDoesNotRefuseTheOtherBranchAtTheTip(t *testing.T) {
+	ctx := context.Background()
+	f := newFull(t, "")
+	defer func() { _ = f.Close() }()
+	a := regtestChain(t, Regtest().Genesis, 4, 1)
+	b := regtestChain(t, chain.Header(a[1]), 3, 2) // forks after height 2: heights 3, 4, 5
+	for _, h := range a {
+		if err := f.Handle(ctx, h); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if ok, err := f.IsValidRootForHeight(ctx, rootOf(b[1]), 4); ok || !errors.Is(err, ErrNotYet) {
+		t.Fatalf("the winner's root at the tip, before it won: %v, %v", ok, err)
+	}
+	if ok, err := f.IsValidRootForHeight(ctx, rootOf(b[2]), 5); ok || !errors.Is(err, ErrNotYet) {
+		t.Fatalf("a root above the tip: %v, %v", ok, err)
+	}
+	for _, h := range b {
+		if err := f.Handle(ctx, h); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if ok, err := f.IsValidRootForHeight(ctx, rootOf(b[1]), 4); err != nil || !ok {
+		t.Fatalf("the winner's root once it won: %v, %v", ok, err)
+	}
+	// Three blocks down, the branch left behind is refused for good.
+	if ok, err := f.IsValidRootForHeight(ctx, rootOf(a[2]), 3); err != nil || ok {
+		t.Fatalf("the root left behind, below the tip: %v, %v", ok, err)
+	}
+	if held, lag := f.Gate(); held || lag != 0 {
+		t.Fatalf("gate %v %d", held, lag)
+	}
+	f.SetClaimed(9)
+	if _, lag := f.Gate(); lag != 4 {
+		t.Fatalf("lag %d", lag)
 	}
 }
 

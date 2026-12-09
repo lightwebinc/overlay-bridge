@@ -307,6 +307,37 @@ sources that failed. Only when no source answered at all (a restart with
 the sources away) does the bridge go on from the chain it holds, with a
 warning that it may be behind.
 
+While the chain is held past `-header-warm-timeout` the bridge says so every
+minute, with the height held, the height claimed and the source that claims
+it. `overlay_bridge_header_gate_held` is `1` for as long, and
+`overlay_bridge_header_claim_lag` is the blocks claimed above the tip.
+
+A claim is only a source's word. A source that has the header it claims
+gives it within a poll, so a claim the tip has not moved toward for 10
+minutes is set aside with a warning that names the source: a broken or
+lying source cannot keep the bridge shut for good. Its claim counts again
+when the chain reaches it. If that leaves no claim at all, the bridge goes
+on from the chain it holds, with the same warning as when no source
+answered. No header is taken on a source's word either way: every one is
+checked.
+
+A followed source that stops is started again, after a wait that doubles
+from one second to one minute; `/v1/sources` shows what stopped it until it
+works again.
+
+**Roots near the tip.** The bridge's own verification does not refuse a
+proof whose root does not match at the tip or the block below it, or whose
+height is above the tip: the chain may hold a header there that a competing
+branch is about to replace, or not hold the block yet. Such a proof is
+"not yet" (result `error` in `overlay_bridge_verify_duration_seconds`, reason `not_yet` in the log): under
+`-verify enforce` the object goes to the engine with no trust marker and
+the engine verifies it in full, once, with no retry here. Two blocks below
+the tip and deeper, a root that does not match is refused.
+
+**Flags are checked first.** `-header-network` (a name or a profile that
+reads and parses) and every `-header-source` entry are checked with the
+other flags, before the bridge waits for topics or starts anything.
+
 **What 404 means.** Once the chain answers, `404` for a height means the
 chain does not hold a header there. For a height above the tip that is "not
 held yet": the block may exist and not have reached this host, exactly as

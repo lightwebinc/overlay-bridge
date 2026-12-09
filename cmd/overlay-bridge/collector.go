@@ -54,6 +54,10 @@ var (
 		"Headers seen on the lane, by outcome.", []string{"outcome"}, nil)
 	descTip = prometheus.NewDesc("overlay_bridge_header_tip_height",
 		"Best chained block height. A flat value with a live lane is the outage signature.", nil, nil)
+	descGate = prometheus.NewDesc("overlay_bridge_header_gate_held",
+		"With -header-source: 1 while the chain is held behind its sources (the read API answers 503 and nothing is verified), 0 once it answers.", nil, nil)
+	descClaimLag = prometheus.NewDesc("overlay_bridge_header_claim_lag",
+		"With -header-source: blocks the followed sources claim above the tip. A claim set aside is not counted.", nil, nil)
 	descRoots = prometheus.NewDesc("overlay_bridge_tracker_roots_total",
 		"Roots answered, by where the answer came from: lane = a header this host received on its header lane; history = the anchor's answer for a height the lane could not have carried to this process (at or below the startup anchor, or pruned out of -header-window); fallback = the anchor's answer for a height the lane should have carried (a gap, a re-anchored parent, a lane that stopped); miss = no answer. Only fallback means verification has moved off the lane; chain = with -header-source, a header of the whole chain this host keeps and checked itself, whichever source proposed it (the other three are then zero).",
 		[]string{"source"}, nil)
@@ -138,7 +142,7 @@ var (
 
 func (c *collector) Describe(ch chan<- *prometheus.Desc) {
 	for _, d := range []*prometheus.Desc{
-		descFeed, descSteak, descHeaders, descTip, descRoots, descFacade,
+		descFeed, descSteak, descHeaders, descTip, descGate, descClaimLag, descRoots, descFacade,
 		descQueue, descLaneSent, descLaneQueued, descQueueDepth, descQueueCap, descQueueBytes, descQueueBytesCap, descUnconfirmed, descPeerClosed, descGuard, descLane, descLaneBound, descLaneConns,
 		descBuild, descVerifyScripts, descMismatch, descShadow, descWarm, descWarmDuration, descConfig,
 		descEngineQueue, descEngineQueueCap, descEngineQueueBytes, descEngineQueueBytesCap, descWorkers, descWorkersBusy, descShedRoute, descShadowQueue, descShadowQueueCap,
@@ -328,6 +332,15 @@ func (c *collector) Collect(ch chan<- prometheus.Metric) {
 		counter(ch, descHeaders, s.Replaced, "replaced")
 		counter(ch, descHeaders, s.Pruned, "pruned")
 		gauge(ch, descTip, float64(s.TipHeight))
+		if g, ok := c.store.(interface{ Gate() (bool, uint32) }); ok {
+			held, lag := g.Gate()
+			v := 0.0
+			if held {
+				v = 1
+			}
+			gauge(ch, descGate, v)
+			gauge(ch, descClaimLag, float64(lag))
+		}
 	}
 	if c.store != nil {
 		// Provenance comes from the store because that is the path the
