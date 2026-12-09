@@ -154,13 +154,13 @@ func main() {
 	flag.StringVar(&c.headersListen, "headers-listen", "[::]:9178", "chain-tracker read API; empty = off")
 	flag.StringVar(&c.headerAnchor, "header-anchor", "", "header service for the initial anchor, gap re-anchor and roots below it")
 	flag.DurationVar(&c.headerAnchorTimeout, "header-anchor-timeout", 5*time.Second, "bounded; never unbounded")
-	flag.UintVar(&c.headerMinBits, "header-min-bits", 0x207fffff, "reject a header declaring an easier compact target than this")
+	flag.UintVar(&c.headerMinBits, "header-min-bits", defaultHeaderMinBits, "reject a header declaring an easier compact target than this")
 	flag.UintVar(&c.headerWindow, "header-window", 0, "retained height window; 0 = unbounded")
 	flag.UintVar(&c.headerWarm, "header-warm", headers.DefaultWarmDepth, "at startup, load the roots of this many heights ending at the anchor from -header-anchor before the lanes open, so a proof against a recent block does not pay the anchor round trip on the verify path; 0 = off")
-	flag.IntVar(&c.headerWarmWorkers, "header-warm-workers", 8, "concurrent anchor reads during the warm-up")
+	flag.IntVar(&c.headerWarmWorkers, "header-warm-workers", defaultHeaderWarmWorkers, "concurrent anchor reads during the warm-up")
 	flag.StringVar(&c.headerSource, "header-source", "", "keep the whole header chain, every header checked by this process, from these sources beside the lane: a comma list of kind=URL, kinds chaintracks and bulk. With it -header-anchor is not asked for anything")
 	flag.StringVar(&c.headerDir, "header-dir", "", "with -header-source: keep the chain in this directory, so it survives a restart; empty keeps it in memory")
-	flag.StringVar(&c.headerNetwork, "header-network", "", "with -header-source: main, test, or the path of a private chain's profile; empty is a regression-test chain when -header-min-bits is 0x207fffff")
+	flag.StringVar(&c.headerNetwork, "header-network", "", "required with -header-source: main, test, regtest, or the path of a private chain's profile")
 	flag.DurationVar(&c.headerWarmTimeout, "header-warm-timeout", time.Minute, "ceiling on the warm-up; past it the bridge starts with what it has loaded, and the rest is fetched on first use")
 	flag.StringVar(&c.edgeIngress, "edge-ingress", "", "up-tunnel hosts, comma list in failover order (side A then side B)")
 	flag.IntVar(&c.edgeBeefPort, "edge-beef-port", 8725, "the open ingress port")
@@ -426,14 +426,7 @@ func run(c config, log *slog.Logger) error {
 		// A chain whose storage failed takes no header and answers nothing:
 		// the bridge stops, and whatever runs it starts it again on a chain
 		// it reads and checks afresh.
-		tasks.go_("header-store", func(ctx context.Context) error {
-			select {
-			case <-ctx.Done():
-				return ctx.Err()
-			case <-hc.failed:
-				return errors.New("header chain: storage failed")
-			}
-		})
+		tasks.go_("header-store", func(ctx context.Context) error { return watchStore(ctx, hc.failed) })
 	}
 	// Only once the lanes listen: the edge starts delivering an announced
 	// topic as soon as it accepts the interest.
@@ -579,7 +572,17 @@ func headerHandler(store *headers.Store, tracker *headers.Tracker) lanes.Handler
 	}
 }
 
+// The defaults of the header flags the whole chain does not read, so that
+// it can tell when one was set.
+const (
+	defaultHeaderMinBits     = 0x207fffff
+	defaultHeaderWarmWorkers = 8
+)
+
 func (c config) validate() error {
+	if c.headerSource != "" && c.headerNetwork == "" {
+		return errors.New("-header-source needs -header-network: main, test, regtest, or the path of a private chain's profile")
+	}
 	if c.headerSource == "" && (c.headerDir != "" || c.headerNetwork != "") {
 		return errors.New("-header-dir and -header-network need -header-source: without it the bridge keeps a tail from -header-anchor, in memory")
 	}

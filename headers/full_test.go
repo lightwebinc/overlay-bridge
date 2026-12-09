@@ -5,6 +5,7 @@ import (
 	"encoding/binary"
 	"encoding/json"
 	"errors"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"testing"
@@ -129,10 +130,27 @@ func TestFullTakesTheLaneAndAnswers(t *testing.T) {
 		t.Fatalf("chaintracks header %v", v)
 	}
 	getJSON(t, srv.URL+"/chaintracks/v2/header/height/99", 404)
-	getJSON(t, srv.URL+"/healthz", 200)
+	// A probe that matches "ok" goes on matching.
+	resp, err := http.Get(srv.URL + "/healthz") //nolint:noctx // a test server
+	if err != nil {
+		t.Fatal(err)
+	}
+	body, _ := io.ReadAll(resp.Body)
+	_ = resp.Body.Close()
+	if resp.StatusCode != 200 || string(body) != "ok" {
+		t.Fatalf("healthz %d %q", resp.StatusCode, body)
+	}
+	// Held behind its sources, the chain cannot say.
+	f.Hold(true)
+	getJSON(t, srv.URL+"/healthz", 503)
+	getJSON(t, srv.URL+"/v1/root/2", 503)
+	if ok, err := f.IsValidRootForHeight(context.Background(), rootOf(hs[1]), 2); ok || !errors.Is(err, ErrBehind) {
+		t.Fatalf("held: %v, %v", ok, err)
+	}
+	f.Hold(false)
 
 	st := f.Stats()
-	if st.Observed != 6 || st.Rejected != 0 || st.TipHeight != 5 || st.FromChain != 5 || st.Misses != 4 || st.FromLane != 0 || st.FromFallback != 0 {
+	if st.Observed != 6 || st.Rejected != 0 || st.TipHeight != 5 || st.FromChain != 5 || st.Misses != 6 || st.FromLane != 0 || st.FromFallback != 0 {
 		t.Fatalf("stats %+v", st)
 	}
 }

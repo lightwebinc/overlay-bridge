@@ -207,10 +207,10 @@ shadow metrics. The feed and the facade route alike.
 | `-header-window` | `0` (unbounded) | retained height window |
 | `-header-warm` | `2016` | heights ending at the anchor whose roots are loaded from the anchor at startup, before the lanes open; `0` = off |
 | `-header-warm-workers` | `8` | concurrent anchor reads during the warm-up |
-| `-header-warm-timeout` | `1m` | ceiling on the warm-up; the bridge then starts with what it loaded. With `-header-source`: the ceiling on catching up before the lanes open |
-| `-header-source` | none | keep the **whole chain**, every header checked by this process: a comma list of `kind=URL`, kinds `chaintracks` (a chaintracks v2 base: a `bheaderd`, another bridge run this way, a broadcaster) and `bulk` (a folder of header files). See [The whole chain](#the-whole-chain) |
+| `-header-warm-timeout` | `1m` | ceiling on the warm-up; the bridge then starts with what it loaded. With `-header-source`: how long the lanes wait for the chain to catch up with its sources; past it the bridge starts and answers nothing from the chain until it has |
+| `-header-source` | none | keep the **whole chain**, every header checked by this process: a comma list of `kind=URL`, kinds `chaintracks` (a chaintracks v2 base: a `bheaderd`, another bridge run this way, a broadcaster; it is followed, and at least one is required) and `bulk` (a folder of header files, read once). Needs `-header-network`. See [The whole chain](#the-whole-chain) |
 | `-header-dir` | none | with `-header-source`: the directory the chain is kept in, so it survives a restart. Empty keeps it in memory |
-| `-header-network` | none | with `-header-source`: `main`, `test`, or the path of a private chain's profile. Empty is a regression-test chain when `-header-min-bits` is `0x207fffff`, and an error otherwise |
+| `-header-network` | none | required with `-header-source`: `main`, `test`, `regtest`, or the path of a private chain's profile. The network is never guessed from another flag |
 
 `-header-min-bits` is the security-relevant one. A header carries the target it
 claims to meet, so checking it only against itself is a check the sender writes
@@ -263,20 +263,16 @@ keeps the whole chain instead, on the tracker of
 | Competing headers | the greater height wins | the most cumulative work wins |
 | A restart | starts again at the anchor's tip, in memory | with `-header-dir`, the chain is read from disk and checked again; the sources bring what was missed |
 | The read API | `/v1/tip`, `/v1/root/{height}`, `/v1/header/{hash}`, two chaintracks routes | the same, and the rest of chaintracks v2 with its event streams and the routes a BRC-100 wallet's chain tracker calls |
-| "Cannot say" | not told apart from "not found" | `503` while the chain has not passed its last checkpoint or its storage failed; `404` only for a header the chain does not have |
+| "Cannot say" | not told apart from "not found" | `503` while the chain has not passed its last checkpoint, has not caught up with its sources, or lost its storage; `404` for a header the chain does not hold |
 | `overlay_bridge_tracker_roots_total` | `lane`, `history`, `fallback`, `miss` | `chain`, `miss` |
 
-`-header-anchor`, `-header-window` and `-header-warm` are not used then: the
-anchor is asked for nothing. `/healthz` on the read API answers JSON, not
-`ok`. A storage failure stops the bridge, so that whatever runs it starts it
-again on a chain it reads and checks afresh.
-
-The network is `-header-network`. A regression-test chain needs no flag: with
-the default `-header-min-bits 0x207fffff` the profile is the standard
-regression-test genesis, no difficulty rule, and that floor, under the name
-`regtest`. On `main` and `test` the network's own rules are stricter than
-any floor, and `-header-min-bits` is not read. Any other private chain is a
+The network is always said, with `-header-network`: `main`, `test`,
+`regtest`, or the path of a private chain's
 [profile file](https://github.com/lightwebinc/bheader/blob/main/docs/operations.md#a-private-chain).
+The bridge does not start on `-header-source` without it, and never works
+the network out from another flag: a chain held to a regression-test chain's
+rules takes any header at all, so that choice has to be made in words.
+`regtest` is the standard regression-test genesis with no difficulty rule.
 
 ```sh
 overlay-bridge ... \
@@ -285,10 +281,43 @@ overlay-bridge ... \
   -header-network main
 ```
 
-Before the lanes open the bridge waits, up to `-header-warm-timeout`, until
-the chain has what a source says there is; past that it starts with what it
-has and the sources go on. The lane's own offers are counted beside the
-other sources' at `/v1/sources` on the read API, by what became of them.
+**Flags that are not read.** `-header-anchor`, `-header-min-bits`,
+`-header-window`, `-header-warm` and `-header-warm-workers` do nothing with
+`-header-source`: the anchor is asked for nothing, and the network's own
+rules decide a header's target. Each one set to something other than its
+default is named in a warning at start.
+
+**Sources.** At least one source must be `chaintracks`. Bulk files are read
+once, so with them alone a header the lane missed would never arrive, every
+later header would be an orphan, and the tip would stop without a word. A
+followed source brings the missing header on its next round. The sign that
+this is not happening is `overlay_bridge_headers_total{outcome="orphaned"}`
+rising while `overlay_bridge_header_tip_height` stays flat: check the
+sources at `/v1/sources` on the read API, where the lane's own offers are
+counted beside the others', by what became of them.
+
+**Catching up.** A chain that is behind does not hold a header that exists,
+and "no such header" would be a wrong answer. So until the chain has reached
+the height a followed source claims, the read API answers `503` on every
+route but `/v1/sources` and `/metrics`, and the bridge verifies no proof
+against it. The lanes wait for that up to `-header-warm-timeout`. Past it
+the bridge starts, still answering `503`, and opens by itself when the chain
+gets there; the log line says the height reached, the height claimed and the
+sources that failed. Only when no source answered at all (a restart with
+the sources away) does the bridge go on from the chain it holds, with a
+warning that it may be behind.
+
+**What 404 means.** Once the chain answers, `404` for a height means the
+chain does not hold a header there. For a height above the tip that is "not
+held yet": the block may exist and not have reached this host, exactly as
+with a tail. A caller that needs a root above the tip asks again; it must
+not read `404` as "this block will never exist".
+
+**Health.** `/healthz` on the read API answers `200` and `ok` as it does for
+a tail, and `503` with the reason while the chain cannot say: not past its
+last checkpoint, behind its sources, or storage failed. A storage failure
+also stops the bridge with an error, so that whatever runs it starts it
+again on a chain it reads and checks afresh.
 
 ## Publishing
 

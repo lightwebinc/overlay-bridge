@@ -60,6 +60,9 @@ type FullOptions struct {
 type Full struct {
 	t *tracker.Tracker
 
+	// hold is set while the chain is known to be behind its sources.
+	hold atomic.Bool
+
 	observed, rejected, orphaned atomic.Uint64
 	answered, misses             atomic.Uint64
 }
@@ -77,6 +80,16 @@ func NewFull(o FullOptions) (*Full, error) {
 	}
 	return &Full{t: t}, nil
 }
+
+// ErrBehind is the answer to a root asked while the chain is held: it is
+// known to be behind its sources, and cannot say what a height commits to.
+var ErrBehind = errors.New("headers: the chain has not caught up with its sources yet")
+
+// Hold stops (true) or starts (false) the chain answering. A chain that is
+// behind holds no header at a height that exists, and "no such header"
+// would be a wrong answer there: while held, the read API answers 503 and
+// IsValidRootForHeight an error. Headers are taken as ever.
+func (f *Full) Hold(on bool) { f.hold.Store(on) }
 
 // Tracker is the chain itself, for the sources that feed it.
 func (f *Full) Tracker() *tracker.Tracker { return f.t }
@@ -120,6 +133,10 @@ func (f *Full) IsValidRootForHeight(_ context.Context, root *chainhash.Hash, hei
 	if root == nil {
 		return false, nil
 	}
+	if f.hold.Load() {
+		f.misses.Add(1)
+		return false, ErrBehind
+	}
 	ok, err := f.t.Verify(chain.Hash(*root), height)
 	if err != nil {
 		f.misses.Add(1)
@@ -162,10 +179,44 @@ func (f *Full) WarmStats() WarmStats { return WarmStats{Done: true} }
 // Handler is the read API over the chain: the native /v1 routes a Store
 // serves, the chaintracks v2 routes with their event streams, and the
 // routes a wallet's chain tracker setting calls. It keeps "this chain has
-// no such header" (404) apart from "this tracker cannot say" (503).
+// no such header" (404) apart from "this chain cannot say" (503): the
+// second is the answer to every route while the chain has not passed its
+// last checkpoint, is held behind its sources, or lost its storage.
+//
+// /healthz answers "ok" as a Store's does, and 503 with the reason when the
+// chain cannot say. /metrics and /v1/sources always answer: they are how an
+// operator sees why.
 func (f *Full) Handler(version string) http.Handler {
 	next := (&api.Server{Tracker: f.t, Version: version}).Handler()
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/metrics", "/v1/sources":
+			next.ServeHTTP(w, r)
+			return
+		case "/healthz":
+			st := f.t.Stats()
+			switch {
+			case st.Failed:
+				http.Error(w, "storage failed", http.StatusServiceUnavailable)
+			case !st.Ready:
+				http.Error(w, "the chain has not passed its last checkpoint", http.StatusServiceUnavailable)
+			case f.hold.Load():
+				http.Error(w, "the chain has not caught up with its sources", http.StatusServiceUnavailable)
+			default:
+				_, _ = w.Write([]byte("ok"))
+			}
+			return
+		}
+		if f.hold.Load() {
+			if strings.Contains(r.URL.Path, "/root/") || strings.Contains(r.URL.Path, "/header/") {
+				f.misses.Add(1)
+			}
+			w.Header().Set("Retry-After", "5")
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusServiceUnavailable)
+			_, _ = w.Write([]byte(`{"error":"the chain has not caught up with its sources yet"}` + "\n"))
+			return
+		}
 		if !strings.Contains(r.URL.Path, "/root/") && !strings.Contains(r.URL.Path, "/header/") {
 			next.ServeHTTP(w, r)
 			return

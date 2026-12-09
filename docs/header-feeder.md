@@ -99,7 +99,9 @@ from an anchor: the lane becomes one source that only proposes, every header
 is held to the network's rules before it is stored, and with `-header-dir`
 the chain is on disk and checked again at every start. Nothing is asked of
 an anchor, so there is no `history` and no `fallback`: every root answered
-is booked `chain`. See
+is booked `chain`. The network is named with `-header-network`, and the
+bridge answers nothing from the chain until it has caught up with a source
+it follows. See
 [configuration](configuration.md#the-whole-chain).
 
 The section below is the earlier design for a tail, kept for the bridges
