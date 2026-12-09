@@ -304,13 +304,16 @@ against it. The lanes wait for that up to `-header-warm-timeout`. Past it
 the bridge starts, still answering `503`, and opens by itself when the chain
 gets there, however long that takes; the log line says the height reached,
 the height claimed and the sources that failed or were set aside. A followed
-source still in its first pass, which has not said how far the chain goes
-yet, is waited for like a claim. Only when every followed source failed or
-was set aside does the bridge go on from the chain it holds, once
-`-header-warm-timeout` is over, with a warning that it may be behind:
-`NO HEADER SOURCE ANSWERED` when every one failed (a restart with the
-sources away), `NO HEADER SOURCE BACKS WHAT IT CLAIMS` when one was set
-aside.
+source still in its first pass, which has not reported yet, is waited for
+like a claim. A source that failed after claiming more than the chain holds
+keeps the chain shut until `-header-warm-timeout` is over: it may only have
+missed a poll. Only when no followed source has a claim that counts (each
+failed, was set aside, or reported and names no height) does the bridge go
+on from the chain it holds, once `-header-warm-timeout` is over, with a
+warning that it may be behind: `NO HEADER SOURCE ANSWERED` when every one
+failed (a restart with the sources away), `NO HEADER SOURCE BACKS WHAT IT
+CLAIMS` when one was set aside, `NO HEADER SOURCE SAYS HOW FAR THE CHAIN
+GOES` when the sources answer and name no height.
 
 While the chain is held past `-header-warm-timeout` the bridge says so every
 minute, with the height held, the height claimed, the source that claims it
@@ -321,16 +324,21 @@ claimed above the tip.
 A claim is only a source's word. A source that has the header it claims
 gives it within a poll, so a source is set aside, with a warning that names
 it, when the tip has stood still for 10 minutes under a height it claims, or
-while it says nothing: a broken or lying source cannot keep the bridge shut
-for good. It counts again as soon as the tip moves, and is set aside again
+while it has not reported: a broken or lying source cannot keep the bridge
+shut for good. It counts again as soon as the tip moves, and is set aside again
 only after another 10 minutes with no new header, so a chain that is moving
-toward a claim never opens short of it. No header is taken on a source's
-word either way: every one is checked.
+toward a claim never opens short of it. With one such source beside a good
+one on a live chain, opening can therefore wait for a gap of 10 minutes
+between blocks. No header is taken on a source's word either way: every one
+is checked.
 
-A bridge that went on without a claim does not forget what was claimed.
-While any followed source's last claim, failed or set aside, is above the
-tip, a route that would answer `404` answers `503`: the chain may not hold
-that header yet.
+A bridge that went on without a claim does not forget at once what was
+claimed. While a followed source's last claim is above the tip, a lookup by
+height that would answer `404` answers `503`: the chain may not hold that
+header yet. The claim of a source that failed or was set aside is kept for
+10 minutes from then, after which `404` is `404` again; a source that works
+and is not set aside keeps its claim. A lookup by hash is never changed: a
+hash the chain does not hold is `404`.
 
 A followed source that stops is started again, after a wait that doubles
 from one second to one minute; `/v1/sources` shows what stopped it until it

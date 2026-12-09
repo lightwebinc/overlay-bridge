@@ -155,14 +155,18 @@ var (
 type gate struct {
 	followed []string          // the sources that are followed, sorted
 	aside    map[string]uint32 // source -> the claim set aside
-	tip      uint32
-	moved    time.Time // when the tip last moved, or the gate began
+	// doubted is when a source's claim was first set aside, failedAt when
+	// a source began to fail: such a claim is remembered for claimStale
+	// and no longer. A doubt ends when the chain reaches the claim.
+	doubted, failedAt map[string]time.Time
+	tip               uint32
+	moved             time.Time // when the tip last moved, or the gate began
 }
 
 func newGate(now time.Time, followed []string) *gate {
 	f := append([]string(nil), followed...)
 	sort.Strings(f)
-	return &gate{followed: f, aside: map[string]uint32{}, moved: now}
+	return &gate{followed: f, aside: map[string]uint32{}, doubted: map[string]time.Time{}, failedAt: map[string]time.Time{}, moved: now}
 }
 
 // gateView is one reading of the followed sources.
@@ -171,15 +175,30 @@ type gateView struct {
 	// worked and is not set aside. by is that source.
 	claimed uint32
 	by      string
-	// known is the greatest height any followed source last claimed,
-	// whatever became of the source since.
+	// known is the greatest height a followed source last claimed. The
+	// claim of a source that failed or was set aside counts for claimStale
+	// after that and then no longer: a source that died claiming a block
+	// it never gave does not leave "cannot say" standing for good.
 	known uint32
-	// pending are the sources that have not said how far the chain goes
-	// yet: their first pass is still running.
+	// pending are the sources that have not reported yet: their first
+	// pass is still running.
 	pending []string
+	// noClaim are the sources that reported and claim no height.
+	noClaim []string
+	// failedAhead is set when a source that last failed had claimed more
+	// than the chain holds.
+	failedAhead bool
 	// dropped are the sources set aside in this reading, aside all that
 	// are set aside, failed the errors of those that last failed.
 	dropped, aside, failed []string
+}
+
+// caughtUp reports whether a chain at tip has reached what its sources
+// claim. A source that failed after claiming more may only have missed a
+// poll: until the wait for the lanes is over, its claim keeps the chain
+// shut.
+func (v gateView) caughtUp(tip uint32, waited bool) bool {
+	return len(v.pending) == 0 && v.by != "" && tip >= v.claimed && (waited || !v.failedAhead)
 }
 
 // read is what the sources that are followed say.
@@ -197,18 +216,37 @@ func (g *gate) read(st tracker.Stats, now time.Time) gateView {
 	var v gateView
 	for _, name := range g.followed {
 		s, seen := st.Sources[name]
-		if seen && s.Claimed > v.known {
-			v.known = s.Claimed
-		}
 		if seen && s.Err != "" {
 			delete(g.aside, name)
+			if _, was := g.failedAt[name]; !was {
+				g.failedAt[name] = now
+			}
+			if now.Sub(g.failedAt[name]) < claimStale && s.Claimed > v.known {
+				v.known = s.Claimed
+			}
+			if s.Claimed > st.Tip.Height {
+				v.failedAhead = true
+			}
 			failed := name + ": " + s.Err
 			v.failed = append(v.failed, failed)
 			continue
 		}
-		// A source that has reported nothing, or has offered headers and
-		// not yet said where it is, is in its first pass.
-		silent := !seen || (s.Claimed == 0 && s.Offered > 0)
+		delete(g.failedAt, name)
+		if seen && s.Claimed <= st.Tip.Height {
+			delete(g.doubted, name)
+		}
+		if at, doubt := g.doubted[name]; seen && s.Claimed > v.known && (!doubt || now.Sub(at) < claimStale) {
+			v.known = s.Claimed
+		}
+		// A source that has reported nothing is in its first pass.
+		silent := !seen
+		if seen && s.Claimed == 0 {
+			// It reported and names no height: it has no claim to wait
+			// for, and none that backs the chain either.
+			delete(g.aside, name)
+			v.noClaim = append(v.noClaim, name)
+			continue
+		}
 		if !silent && s.Claimed <= st.Tip.Height {
 			delete(g.aside, name)
 			if s.Claimed >= v.claimed {
@@ -227,6 +265,9 @@ func (g *gate) read(st tracker.Stats, now time.Time) gateView {
 		}
 		if stalled {
 			g.aside[name] = s.Claimed
+			if _, was := g.doubted[name]; !was {
+				g.doubted[name] = now
+			}
 			v.dropped = append(v.dropped, what)
 			v.aside = append(v.aside, what)
 			continue
@@ -323,7 +364,7 @@ func buildFull(ctx context.Context, c config, log *slog.Logger) (*headerChain, e
 			failed := strings.Join(v.failed, "; ")
 			switch {
 			case !held:
-			case st.Ready && len(v.pending) == 0 && v.by != "" && st.Tip.Height >= v.claimed:
+			case st.Ready && v.caughtUp(st.Tip.Height, waited):
 				full.Hold(false)
 				held = false
 				attrs := []any{"height", st.Tip.Height, "claimed", v.claimed, "took", now.Sub(start).Round(time.Millisecond)}
@@ -343,11 +384,14 @@ func buildFull(ctx context.Context, c config, log *slog.Logger) (*headerChain, e
 				full.Hold(false)
 				held = false
 				msg := "NO HEADER SOURCE ANSWERED"
-				if len(v.aside) > 0 {
+				switch {
+				case len(v.aside) > 0:
 					msg = "NO HEADER SOURCE BACKS WHAT IT CLAIMS"
+				case len(v.noClaim) > 0:
+					msg = "NO HEADER SOURCE SAYS HOW FAR THE CHAIN GOES"
 				}
 				log.Warn(msg+": the bridge answers from the chain it holds, which may be behind; a height above its tip is not answered while a source last claimed more; the lane and the sources go on",
-					"height", st.Tip.Height, "last_claimed", v.known, "sources_failed", failed, "sources_set_aside", strings.Join(v.aside, "; "), "waited", now.Sub(start).Round(time.Millisecond))
+					"height", st.Tip.Height, "last_claimed", v.known, "sources_failed", failed, "sources_set_aside", strings.Join(v.aside, "; "), "sources_no_claim", strings.Join(v.noClaim, "; "), "waited", now.Sub(start).Round(time.Millisecond))
 				close(opened)
 			case waited && now.Sub(warned) >= gateWarnEvery:
 				warned = now

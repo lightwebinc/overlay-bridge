@@ -121,8 +121,9 @@ func (notYet) NotYet() bool { return true }
 // SetClaimed records the height the followed sources claim, for Gate.
 func (f *Full) SetClaimed(h uint32) { f.claimed.Store(h) }
 
-// SetKnown records the greatest height any followed source last claimed,
-// whether or not that source still counts. Once the chain answers, a height
+// SetKnown records the greatest height a followed source last claimed,
+// whether or not that source still counts toward opening; the caller lets
+// the claim of a source long failed or set aside lapse. Once the chain answers, a height
 // above its tip and at or below this one is "cannot say" (503), not "no
 // such header": a source said the chain goes there.
 func (f *Full) SetKnown(h uint32) { f.known.Store(h) }
@@ -273,7 +274,10 @@ func (f *Full) Handler(version string) http.Handler {
 			next.ServeHTTP(w, r)
 			return
 		}
-		rec := &statusWriter{ResponseWriter: w, behind: f.known.Load() > f.t.Tip().Height}
+		// Only a height can be "not held yet": a hash the chain does not
+		// hold stays "no such header".
+		byHeight := strings.Contains(r.URL.Path, "/root/") || strings.Contains(r.URL.Path, "/header/height/")
+		rec := &statusWriter{ResponseWriter: w, behind: byHeight && f.known.Load() > f.t.Tip().Height}
 		next.ServeHTTP(rec, r)
 		if rec.code == 0 || rec.code == http.StatusOK {
 			f.answered.Add(1)
