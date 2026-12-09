@@ -496,3 +496,24 @@ func TestSkipScriptsWaivesOnlyScripts(t *testing.T) {
 		t.Fatalf("immature coinbase spend: %s %v", vd.Result, vd.Err)
 	}
 }
+
+// sayNotYet is a tracker that knows its own tip and says "not yet" in the
+// answer itself.
+type sayNotYet struct{ roots }
+
+type notYetErr struct{}
+
+func (notYetErr) Error() string { return "not yet" }
+func (notYetErr) NotYet() bool  { return true }
+
+func (s *sayNotYet) IsValidRootForHeight(context.Context, *chainhash.Hash, uint32) (bool, error) {
+	return false, notYetErr{}
+}
+
+// A tracker's own "not yet" is not a refusal and not a tracker failure,
+// even when its tip has since passed the height.
+func TestTrackerSaysNotYetItself(t *testing.T) {
+	f := newFixture(t)
+	tr := &sayNotYet{roots{m: map[uint32]chainhash.Hash{}, tip: 200}}
+	check(t, (&Verifier{Tracker: tr, Network: NetworkAll}).Verify(t.Context(), beefOf(t, f.child)), ResultError, ReasonNotYet)
+}

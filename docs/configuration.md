@@ -207,7 +207,10 @@ shadow metrics. The feed and the facade route alike.
 | `-header-window` | `0` (unbounded) | retained height window |
 | `-header-warm` | `2016` | heights ending at the anchor whose roots are loaded from the anchor at startup, before the lanes open; `0` = off |
 | `-header-warm-workers` | `8` | concurrent anchor reads during the warm-up |
-| `-header-warm-timeout` | `1m` | ceiling on the warm-up; the bridge then starts with what it loaded |
+| `-header-warm-timeout` | `1m` | ceiling on the warm-up; the bridge then starts with what it loaded. With `-header-source`: how long the lanes wait for the chain to catch up with its sources; past it the bridge starts and answers nothing from the chain until it has |
+| `-header-source` | none | keep the **whole chain**, every header checked by this process: a comma list of `kind=URL`, kinds `chaintracks` (a chaintracks v2 base: a `bheaderd`, another bridge run this way, a broadcaster; it is followed, and at least one is required) and `bulk` (a folder of header files, read once). Needs `-header-network`. See [The whole chain](#the-whole-chain) |
+| `-header-dir` | none | with `-header-source`: the directory the chain is kept in, so it survives a restart. Empty keeps it in memory |
+| `-header-network` | none | required with `-header-source`: `main`, `test`, `regtest`, or the path of a private chain's profile. The network is never guessed from another flag |
 
 `-header-min-bits` is the security-relevant one. A header carries the target it
 claims to meet, so checking it only against itself is a check the sender writes
@@ -242,6 +245,152 @@ the startup anchor, `fallback` above it, so it does not flatter
 whether the lane rather than a third party is feeding verification. Only
 `fallback` means the lane missed a height it should have carried; see
 [provenance](header-feeder.md#provenance-is-counted).
+
+### The whole chain
+
+Without `-header-source` the bridge keeps a tail: it starts at the anchor's
+tip, takes what the lane delivers from there, and asks the anchor for every
+root below. That is everything above this heading. With `-header-source` it
+keeps the whole chain instead, on the tracker of
+[bheader](https://github.com/lightwebinc/bheader):
+
+| | A tail (`-header-anchor`) | The whole chain (`-header-source`) |
+| --- | --- | --- |
+| What is checked | a header's work against `-header-min-bits` and its own target | every rule the network holds a header to: the work, the difficulty rule, the checkpoints, the time |
+| A root the lane did not carry | the anchor's answer, taken as given | from a header this process fetched and checked itself |
+| The lane | the chain | one source among those given; like them it only proposes |
+| A gap in the lane | re-anchored: the anchor names the missing parent | filled by a source, header by header, each checked |
+| Competing headers | the greater height wins | the most cumulative work wins |
+| A restart | starts again at the anchor's tip, in memory | with `-header-dir`, the chain is read from disk and checked again; the sources bring what was missed |
+| The read API | `/v1/tip`, `/v1/root/{height}`, `/v1/header/{hash}`, two chaintracks routes | the same, and the rest of chaintracks v2 with its event streams and the routes a BRC-100 wallet's chain tracker calls |
+| "Cannot say" | not told apart from "not found" | `503` while the chain has not passed its last checkpoint, has not caught up with its sources, or lost its storage; `404` for a header the chain does not hold |
+| `overlay_bridge_tracker_roots_total` | `lane`, `history`, `fallback`, `miss` | `chain`, `miss` |
+
+The network is always said, with `-header-network`: `main`, `test`,
+`regtest`, or the path of a private chain's
+[profile file](https://github.com/lightwebinc/bheader/blob/main/docs/operations.md#a-private-chain).
+The bridge does not start on `-header-source` without it, and never works
+the network out from another flag: a chain held to a regression-test chain's
+rules takes any header at all, so that choice has to be made in words.
+`regtest` is the standard regression-test genesis with no difficulty rule.
+
+```sh
+overlay-bridge ... \
+  -header-source  'chaintracks=http://192.0.2.10:8090/chaintracks/v2' \
+  -header-dir     /var/lib/overlay-bridge/headers \
+  -header-network main
+```
+
+**Flags that are not read.** `-header-anchor`, `-header-min-bits`,
+`-header-window`, `-header-warm` and `-header-warm-workers` do nothing with
+`-header-source`: the anchor is asked for nothing, and the network's own
+rules decide a header's target. Each one set to something other than its
+default is named in a warning at start.
+
+**Sources.** At least one source must be `chaintracks`. Bulk files are read
+once, so with them alone a header the lane missed would never arrive, every
+later header would be an orphan, and the tip would stop without a word. A
+followed source brings the missing header on its next round. The sign that
+this is not happening is `overlay_bridge_headers_total{outcome="orphaned"}`
+rising while `overlay_bridge_header_tip_height` stays flat: check the
+sources at `/v1/sources` on the read API, where the lane's own offers are
+counted beside the others', by what became of them.
+
+**A lane ahead of the chain.** The header lane brings each header once, and a
+header whose parent is not held is not kept. So a chain that missed a block
+(the bridge was down when it was mined, and no source has given it since)
+connects nothing the lane brings after it. Two distinct headers with valid
+work that do not connect, under a tip that does not change, are taken as
+that: `/healthz` answers `503` with the reason,
+`overlay_bridge_header_lane_ahead` is `1`, a height above the tip answers
+`503` on the read API, a root above the tip stays "not yet", and a warning
+repeats every minute. A header counts only if its hash meets the target its
+own bits name, those bits are no easier than four times the tip's target
+(difficulty does not fall that far in the few blocks a gap spans) nor than
+the network allows, and its time is later than the tip's; the same header
+delivered twice counts once.
+So junk, replays and old headers whose fork point was let go do not count.
+It ends when the tip changes, by height or by hash, which takes a source
+that answers. Alert on the gauge. On a regression-test chain any header has
+valid work and the tip is at the network's limit, so there anyone who can
+write to the lane can raise it; that is a property of the lab chain.
+
+**Catching up.** A chain that is behind does not hold a header that exists,
+and "no such header" would be a wrong answer. So until the chain has reached
+the height a followed source claims, the read API answers `503` on every
+route but `/v1/sources` and `/metrics`, and the bridge verifies no proof
+against it. The header lane is taken from the moment the bridge starts,
+before it waits for its engines or its sources, so a block mined in a wait
+is not missed; the object lanes and the read API wait for the chain up to
+`-header-warm-timeout`, counted from when that wait begins, after the
+engines' topic wait. Past it
+the bridge starts, still answering `503`, and opens by itself when the chain
+gets there, however long that takes; the log line says the height reached,
+the height claimed and the sources that failed or were set aside. A followed
+source still in its first pass, which has not reported yet, is waited for
+like a claim. A source that failed after claiming more than the chain holds
+keeps the chain shut until `-header-warm-timeout` is over: it may only have
+missed a poll. Only when no followed source has a claim that counts (each
+failed, was set aside, or reported and names no height) does the bridge go
+on from the chain it holds, once `-header-warm-timeout` is over, with a
+warning that it may be behind: `NO HEADER SOURCE ANSWERED` when every one
+failed (a restart with the sources away), `NO HEADER SOURCE BACKS WHAT IT
+CLAIMS` when one was set aside, `NO HEADER SOURCE SAYS HOW FAR THE CHAIN
+GOES` when the sources answer and name no height.
+
+While the chain is held past `-header-warm-timeout` the bridge says so every
+minute, with the height held, the height claimed, the source that claims it
+and the sources still in their first pass. `overlay_bridge_header_gate_held`
+is `1` for as long, and `overlay_bridge_header_claim_lag` is the blocks
+claimed above the tip.
+
+A claim is only a source's word. A source that has the header it claims
+gives it within a poll, so a source is set aside, with a warning that names
+it, when the tip has stood still for 10 minutes under a height it claims, or
+while it has not reported: a broken or lying source cannot keep the bridge
+shut for good. It counts again as soon as the tip moves, and is set aside again
+only after another 10 minutes with no new header, so a chain that is moving
+toward a claim never opens short of it. With one such source beside a good
+one on a live chain, opening can therefore wait for a gap of 10 minutes
+between blocks. No header is taken on a source's word either way: every one
+is checked.
+
+A bridge that went on without a claim does not forget at once what was
+claimed. While a followed source's last claim is above the tip, a lookup by
+height that would answer `404` answers `503`: the chain may not hold that
+header yet. The claim of a source that failed or was set aside is kept for
+10 minutes from then, after which `404` is `404` again; a source that works
+and is not set aside keeps its claim. A lookup by hash is never changed: a
+hash the chain does not hold is `404`.
+
+A followed source that stops is started again, after a wait that doubles
+from one second to one minute; `/v1/sources` shows what stopped it until it
+works again.
+
+**Roots near the tip.** The bridge's own verification does not refuse a
+proof whose root does not match at the tip or the block below it, or whose
+height is above the tip: the chain may hold a header there that a competing
+branch is about to replace, or not hold the block yet. Such a proof is
+"not yet" (result `error` in `overlay_bridge_verify_duration_seconds`, reason `not_yet` in the log): under
+`-verify enforce` the object goes to the engine with no trust marker and
+the engine verifies it in full, once, with no retry here. Two blocks below
+the tip and deeper, a root that does not match is refused.
+
+**Flags are checked first.** `-header-network` (a name or a profile that
+reads and parses) and every `-header-source` entry are checked with the
+other flags, before the bridge waits for topics or starts anything.
+
+**What 404 means.** Once the chain answers, `404` for a height means the
+chain does not hold a header there. For a height above the tip that is "not
+held yet": the block may exist and not have reached this host, exactly as
+with a tail. A caller that needs a root above the tip asks again; it must
+not read `404` as "this block will never exist".
+
+**Health.** `/healthz` on the read API answers `200` and `ok` as it does for
+a tail, and `503` with the reason while the chain cannot say: not past its
+last checkpoint, behind its sources, or storage failed. A storage failure
+also stops the bridge with an error, so that whatever runs it starts it
+again on a chain it reads and checks afresh.
 
 ## Publishing
 

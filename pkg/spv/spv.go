@@ -388,6 +388,15 @@ type watchTracker struct {
 
 func (w *watchTracker) IsValidRootForHeight(ctx context.Context, root *chainhash.Hash, height uint32) (bool, error) {
 	ok, err := w.inner.IsValidRootForHeight(ctx, root, height)
+	// A tracker that knows its own tip says "not yet" itself, in the same
+	// answer, so no second read of the tip can race a header arriving.
+	var ny interface{ NotYet() bool }
+	if err != nil && errors.As(err, &ny) && ny.NotYet() {
+		w.mu.Lock()
+		w.notYet = true
+		w.mu.Unlock()
+		return false, nil
+	}
 	if err != nil {
 		w.mu.Lock()
 		w.failed = true

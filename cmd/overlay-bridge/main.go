@@ -88,6 +88,9 @@ type config struct {
 	headerWarm          uint
 	headerWarmWorkers   int
 	headerWarmTimeout   time.Duration
+	headerSource        string
+	headerDir           string
+	headerNetwork       string
 
 	edgeIngress        string
 	edgeBeefPort       int
@@ -151,10 +154,13 @@ func main() {
 	flag.StringVar(&c.headersListen, "headers-listen", "[::]:9178", "chain-tracker read API; empty = off")
 	flag.StringVar(&c.headerAnchor, "header-anchor", "", "header service for the initial anchor, gap re-anchor and roots below it")
 	flag.DurationVar(&c.headerAnchorTimeout, "header-anchor-timeout", 5*time.Second, "bounded; never unbounded")
-	flag.UintVar(&c.headerMinBits, "header-min-bits", 0x207fffff, "reject a header declaring an easier compact target than this")
+	flag.UintVar(&c.headerMinBits, "header-min-bits", defaultHeaderMinBits, "reject a header declaring an easier compact target than this")
 	flag.UintVar(&c.headerWindow, "header-window", 0, "retained height window; 0 = unbounded")
 	flag.UintVar(&c.headerWarm, "header-warm", headers.DefaultWarmDepth, "at startup, load the roots of this many heights ending at the anchor from -header-anchor before the lanes open, so a proof against a recent block does not pay the anchor round trip on the verify path; 0 = off")
-	flag.IntVar(&c.headerWarmWorkers, "header-warm-workers", 8, "concurrent anchor reads during the warm-up")
+	flag.IntVar(&c.headerWarmWorkers, "header-warm-workers", defaultHeaderWarmWorkers, "concurrent anchor reads during the warm-up")
+	flag.StringVar(&c.headerSource, "header-source", "", "keep the whole header chain, every header checked by this process, from these sources beside the lane: a comma list of kind=URL, kinds chaintracks and bulk. With it -header-anchor is not asked for anything")
+	flag.StringVar(&c.headerDir, "header-dir", "", "with -header-source: keep the chain in this directory, so it survives a restart; empty keeps it in memory")
+	flag.StringVar(&c.headerNetwork, "header-network", "", "required with -header-source: main, test, regtest, or the path of a private chain's profile")
 	flag.DurationVar(&c.headerWarmTimeout, "header-warm-timeout", time.Minute, "ceiling on the warm-up; past it the bridge starts with what it has loaded, and the rest is fetched on first use")
 	flag.StringVar(&c.edgeIngress, "edge-ingress", "", "up-tunnel hosts, comma list in failover order (side A then side B)")
 	flag.IntVar(&c.edgeBeefPort, "edge-beef-port", 8725, "the open ingress port")
@@ -203,6 +209,27 @@ func run(c config, log *slog.Logger) error {
 	}
 	log.Info("ECDSA verifier", "sig_verifier", c.verifier())
 
+	// ---- headers: the chain tracker the engine verifies against. The chain
+	// and its lane come first, before anything waits: a block mined while
+	// the bridge waits for its engines or for its header sources is a
+	// header the lane brings once, and a chain that missed it cannot
+	// connect any header after it.
+	hc, err := openHeaders(ctx, c, log)
+	if err != nil {
+		return err
+	}
+	defer hc.close()
+	tasks := newGroup(ctx)
+	defer func() { // before the chain closes: the lane offers it no header after
+		tasks.cancel()
+		tasks.wg.Wait()
+	}()
+	headerLane := &lanes.Lane{
+		Name: "header", Class: objfmt.ClassBlockHeader, Addr: c.headerLane,
+		Handle: hc.handle, Log: log, MaxObject: headers.Size,
+	}
+	tasks.go_("header-lane", headerLane.Serve)
+
 	names := splitList(c.topics)
 	// With -topics-from engine the engines say what is carried. Asked before
 	// anything opens, so the lanes and the announcer start with their lists.
@@ -221,13 +248,13 @@ func run(c config, log *slog.Logger) error {
 	}
 	g := guard.New(c.guardTTL, c.guardEntries)
 
-	// ---- headers: the chain tracker the engine verifies against.
-	store, err := buildStore(ctx, c, log)
-	if err != nil {
-		return err
+	// The chain catches up with its sources, or the wait for that ends,
+	// before an object is verified against it.
+	if hc.wait != nil {
+		if err := hc.wait(ctx); err != nil {
+			return err
+		}
 	}
-	tracker := headers.NewTracker(store)
-	warmStore(ctx, c, store, log)
 
 	// ---- feed: delivered objects become ordinary submits.
 	var submitter feed.DetailSubmitter
@@ -255,7 +282,7 @@ func run(c config, log *slog.Logger) error {
 	if vmode != feed.VerifyOff {
 		network, _ := spv.ParseNetwork(c.verifyNetwork)    // validated above
 		finality, _ := spv.ParseFinality(c.verifyFinality) // validated above
-		verifier := &spv.Verifier{Tracker: tracker, Network: network, Finality: finality, Timeout: c.verifyTimeout}
+		verifier := &spv.Verifier{Tracker: hc.tracker, Network: network, Finality: finality, Timeout: c.verifyTimeout}
 		// The loop guard's identity of an object is taken with its txids.
 		verifier.ObjectDigest = g != nil
 		f.Verify = verifier
@@ -359,7 +386,6 @@ func run(c config, log *slog.Logger) error {
 		}
 	}
 
-	tasks := newGroup(ctx)
 	if submitter != nil && f.Workers > 0 {
 		// Engine submits run off the lane's read loop, so an engine stall
 		// never holds the delivery socket past the edge's write deadline.
@@ -411,12 +437,13 @@ func run(c config, log *slog.Logger) error {
 		Handle: f.Handle, Log: log, MaxObject: objectCeiling + objfmt.BEEFDeliveryHeaderSize,
 		SizeHistogram: true,
 	}
-	headerLane := &lanes.Lane{
-		Name: "header", Class: objfmt.ClassBlockHeader, Addr: c.headerLane,
-		Handle: headerHandler(store, tracker), Log: log, MaxObject: headers.Size,
-	}
 	tasks.go_("beef-lane", beefLane.Serve)
-	tasks.go_("header-lane", headerLane.Serve)
+	if hc.failed != nil {
+		// A chain whose storage failed takes no header and answers nothing:
+		// the bridge stops, and whatever runs it starts it again on a chain
+		// it reads and checks afresh.
+		tasks.go_("header-store", func(ctx context.Context) error { return watchStore(ctx, hc.failed) })
+	}
 	// Only once the lanes listen: the edge starts delivering an announced
 	// topic as soon as it accepts the interest.
 	if ann != nil {
@@ -489,14 +516,14 @@ func run(c config, log *slog.Logger) error {
 	// ---- header read API.
 	var api *headers.API
 	if c.headersListen != "" {
-		api = &headers.API{Listen: splitList(c.headersListen), Store: store, Log: log}
+		api = &headers.API{Listen: splitList(c.headersListen), Store: hc.store, Routes: hc.routes, Log: log}
 		tasks.go_("header-api", api.Serve)
 	}
 
 	// ---- metrics and health.
 	if c.metricsAddr != "" {
 		col := &collector{
-			feed: f, guard: g, store: store, tracker: tracker,
+			feed: f, guard: g, store: hc.stats,
 			facade: fac, publish: publish, publishLanes: laneNames,
 			lanes:    []*lanes.Lane{beefLane, headerLane},
 			timings:  tim,
@@ -523,7 +550,7 @@ func run(c config, log *slog.Logger) error {
 				case <-ctx.Done():
 					return ctx.Err()
 				case <-t.C:
-					fs, hs := f.Stats(), store.Stats()
+					fs, hs := f.Stats(), hc.stats.Stats()
 					log.Info("stats",
 						"submitted", fs.Submitted, "engine_error", fs.EngineError,
 						"unknown_topic", fs.UnknownTopic, "rejected", fs.Rejected,
@@ -561,7 +588,30 @@ func headerHandler(store *headers.Store, tracker *headers.Tracker) lanes.Handler
 	}
 }
 
+// The defaults of the header flags the whole chain does not read, so that
+// it can tell when one was set.
+const (
+	defaultHeaderMinBits     = 0x207fffff
+	defaultHeaderWarmWorkers = 8
+)
+
 func (c config) validate() error {
+	if c.headerSource != "" && c.headerNetwork == "" {
+		return errors.New("-header-source needs -header-network: main, test, regtest, or the path of a private chain's profile")
+	}
+	if c.headerSource != "" {
+		// Said here, before anything is started: a mistyped network or
+		// source costs no topic wait and leaves nothing behind.
+		if _, err := headerProfile(c); err != nil {
+			return err
+		}
+		if _, err := headerSources(c.headerSource); err != nil {
+			return err
+		}
+	}
+	if c.headerSource == "" && (c.headerDir != "" || c.headerNetwork != "") {
+		return errors.New("-header-dir and -header-network need -header-source: without it the bridge keeps a tail from -header-anchor, in memory")
+	}
 	switch c.mode {
 	case "sink", "feed", "all":
 	default:
@@ -589,8 +639,8 @@ func (c config) validate() error {
 		if strings.Contains(c.engine, "/api/v1") {
 			return errors.New("-engine is a bare origin: it carries no /api/v1 prefix")
 		}
-		if c.headerAnchor == "" {
-			return errors.New("-header-anchor is required unless -mode sink")
+		if c.headerAnchor == "" && c.headerSource == "" {
+			return errors.New("-header-anchor is required unless -mode sink, or -header-source keeps the whole chain")
 		}
 		if strings.TrimSpace(c.topics) == "" && c.topicsFrom == "" {
 			return errors.New("-topics is required unless -mode sink or -topics-from engine: the bridge holds the only topic name map")
