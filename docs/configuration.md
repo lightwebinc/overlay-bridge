@@ -305,12 +305,15 @@ that: `/healthz` answers `503` with the reason,
 `overlay_bridge_header_lane_ahead` is `1`, a height above the tip answers
 `503` on the read API, a root above the tip stays "not yet", and a warning
 repeats every minute. A header counts only if its hash meets the target its
-own bits name, those bits are no easier than the network allows, and its
-time is later than the tip's; the same header delivered twice counts once.
+own bits name, those bits are no easier than four times the tip's target
+(difficulty does not fall that far in the few blocks a gap spans) nor than
+the network allows, and its time is later than the tip's; the same header
+delivered twice counts once.
 So junk, replays and old headers whose fork point was let go do not count.
 It ends when the tip changes, by height or by hash, which takes a source
 that answers. Alert on the gauge. On a regression-test chain any header has
-valid work, so there anyone who can write to the lane can raise it.
+valid work and the tip is at the network's limit, so there anyone who can
+write to the lane can raise it; that is a property of the lab chain.
 
 **Catching up.** A chain that is behind does not hold a header that exists,
 and "no such header" would be a wrong answer. So until the chain has reached

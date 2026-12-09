@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"math/big"
 	"net/http"
 	"strings"
 	"sync"
@@ -104,7 +105,7 @@ func (f *Full) LaneAhead() bool {
 // The same header delivered twice counts once.
 func (f *Full) laneOrphan(h *chain.Header) {
 	tip := f.t.Tip()
-	if !ownWork(f.t.Params(), h) || h.Time() <= tip.Header.Time() {
+	if !ownWork(f.t.Params(), tip.Header.Bits(), h) || h.Time() <= tip.Header.Time() {
 		return
 	}
 	f.aheadMu.Lock()
@@ -117,10 +118,29 @@ func (f *Full) laneOrphan(h *chain.Header) {
 	}
 }
 
+// AheadEasiest is how much easier than the tip's target a header with no
+// parent may be and still count toward LaneAhead: difficulty does not fall
+// by that much in the few blocks a gap in the lane spans, and a header at
+// the network's limit, cheap to make on a network whose blocks are far
+// harder, does not count.
+const AheadEasiest = 4
+
 // ownWork reports whether a header carries the work its bits claim, at bits
-// the network allows: what can be checked of a header with no parent.
-func ownWork(p *chain.Params, h *chain.Header) bool {
-	target, err := chain.Target(h.Bits())
+// the network allows and within AheadEasiest of the tip's target: what can
+// be checked of a header with no parent.
+func ownWork(p *chain.Params, tipBits uint32, h *chain.Header) bool {
+	return targetAllowed(p, tipBits, h.Bits()) && func() bool {
+		target, _ := chain.Target(h.Bits())
+		return chain.Meets(h.Hash(), target)
+	}()
+}
+
+// targetAllowed reports whether bits name a target no easier than the
+// network's limit, its floor, and AheadEasiest times the tip's target. On a
+// regression-test chain the tip is at the limit, so it allows anything the
+// network does.
+func targetAllowed(p *chain.Params, tipBits, bits uint32) bool {
+	target, err := chain.Target(bits)
 	if err != nil {
 		return false
 	}
@@ -133,7 +153,11 @@ func ownWork(p *chain.Params, h *chain.Header) bool {
 			return false
 		}
 	}
-	return chain.Meets(h.Hash(), target)
+	tipTarget, err := chain.Target(tipBits)
+	if err != nil {
+		return false
+	}
+	return target.Cmp(new(big.Int).Mul(tipTarget, big.NewInt(AheadEasiest))) <= 0
 }
 
 var _ chaintracker.ChainTracker = (*Full)(nil)

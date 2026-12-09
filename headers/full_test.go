@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"math/big"
 	"net/http"
 	"net/http/httptest"
 	"testing"
@@ -352,5 +353,37 @@ func TestRegtestIsNamedForAWallet(t *testing.T) {
 	p := Regtest()
 	if p.Name != "regtest" || p.Genesis.Hash().String() != "0f9188f13cb7b2c71f2a335e3a4fc328bf5beb436012afca590b1a11466e2206" {
 		t.Fatalf("%s %s", p.Name, p.Genesis.Hash())
+	}
+}
+
+// A header with no parent counts toward LaneAhead only at a target near the
+// tip's: on main, a header at the network's limit is cheap next to a block,
+// and says nothing of a missed one.
+func TestAnAheadHeaderIsNoEasierThanTheTipAllows(t *testing.T) {
+	main := chain.Mainnet()
+	const tip = 0x1b0404cb // a tip far harder than the limit
+	tipTarget, _ := chain.Target(tip)
+	at := func(mul int64) uint32 { return chain.Compact(new(big.Int).Mul(tipTarget, big.NewInt(mul))) }
+	for _, c := range []struct {
+		name string
+		bits uint32
+		want bool
+	}{
+		{"the network's limit", main.PowLimit, false},
+		{"the tip's own", tip, true},
+		{"harder than the tip", 0x1a0404cb, true},
+		{"AheadEasiest times the tip's", at(AheadEasiest), true},
+		{"twice AheadEasiest times the tip's", at(2 * AheadEasiest), false},
+		{"bits that are no target", 0, false},
+	} {
+		if got := targetAllowed(main, tip, c.bits); got != c.want {
+			t.Errorf("%s (%08x): %v, want %v", c.name, c.bits, got, c.want)
+		}
+	}
+	// On a regression-test chain the tip is at the limit: any header the
+	// network allows counts.
+	rt := Regtest()
+	if !targetAllowed(rt, rt.PowLimit, rt.PowLimit) {
+		t.Error("regtest: a header at the limit under a tip at the limit")
 	}
 }
