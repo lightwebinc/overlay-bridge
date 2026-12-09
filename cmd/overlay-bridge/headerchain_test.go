@@ -401,45 +401,247 @@ func TestLaneAndReadsTogether(t *testing.T) {
 	}
 }
 
+// gateStats is a reading of the chain for a gate test: the tip, what each
+// source claims, and the sources that last failed.
+func gateStats(tip uint32, claims map[string]uint32, failed ...string) tracker.Stats {
+	s := tracker.Stats{Ready: true, Sources: map[string]tracker.SourceStats{}}
+	s.Tip.Height = tip
+	for n, c := range claims {
+		s.Sources[n] = tracker.SourceStats{Claimed: c}
+	}
+	for _, n := range failed {
+		st := s.Sources[n]
+		st.Err = "down"
+		s.Sources[n] = st
+	}
+	s.Sources["bulk"] = tracker.SourceStats{Claimed: 1 << 30}
+	return s
+}
+
 // A claim nothing backs is set aside once the tip has stood still under it
-// for claimStale, and counts again when the chain reaches it.
+// for claimStale, and counts again as soon as the tip moves.
 func TestGateSetsAsideAClaimNothingBacks(t *testing.T) {
 	now := time.Unix(1_700_000_000, 0)
-	g := newGate(now)
+	g := newGate(now, []string{"chaintracks-3", "chaintracks", "chaintracks-2"})
 	st := func(tip uint32, claims map[string]uint32) tracker.Stats {
-		s := tracker.Stats{Ready: true, Sources: map[string]tracker.SourceStats{}}
-		s.Tip.Height = tip
-		for n, c := range claims {
-			s.Sources[n] = tracker.SourceStats{Claimed: c}
-		}
-		s.Sources["chaintracks-3"] = tracker.SourceStats{Claimed: 99, Err: "down"}
-		s.Sources["bulk"] = tracker.SourceStats{Claimed: 1 << 30}
-		return s
+		claims["chaintracks-3"] = 99
+		return gateStats(tip, claims, "chaintracks-3")
 	}
-	claims := map[string]uint32{"chaintracks": 10, "chaintracks-2": 1_000_000_000}
-	claimed, by, dropped, failed := g.read(st(10, claims), now)
-	if claimed != 1_000_000_000 || by != "chaintracks-2" || len(dropped) != 0 || len(failed) != 1 {
-		t.Fatalf("at first: %d %q %v %v", claimed, by, dropped, failed)
+	v := g.read(st(10, map[string]uint32{"chaintracks": 10, "chaintracks-2": 1_000_000_000}), now)
+	if v.claimed != 1_000_000_000 || v.by != "chaintracks-2" || len(v.dropped) != 0 || len(v.failed) != 1 || v.known != 1_000_000_000 {
+		t.Fatalf("at first: %+v", v)
 	}
 	// The tip moves: the clock starts again.
 	now = now.Add(claimStale - time.Second)
 	g.read(st(11, map[string]uint32{"chaintracks": 11, "chaintracks-2": 1_000_000_000}), now)
 	now = now.Add(claimStale - time.Second)
-	if claimed, _, dropped, _ = g.read(st(11, map[string]uint32{"chaintracks": 11, "chaintracks-2": 1_000_000_000}), now); claimed != 1_000_000_000 || len(dropped) != 0 {
-		t.Fatalf("before the time is up: %d %v", claimed, dropped)
+	if v = g.read(st(11, map[string]uint32{"chaintracks": 11, "chaintracks-2": 1_000_000_000}), now); v.claimed != 1_000_000_000 || len(v.dropped) != 0 {
+		t.Fatalf("before the time is up: %+v", v)
 	}
 	now = now.Add(2 * time.Second)
-	claimed, by, dropped, _ = g.read(st(11, map[string]uint32{"chaintracks": 11, "chaintracks-2": 1_000_000_001}), now)
-	if claimed != 11 || by != "chaintracks" || len(dropped) != 1 || !strings.Contains(dropped[0], "chaintracks-2") {
-		t.Fatalf("set aside: %d %q %v", claimed, by, dropped)
+	v = g.read(st(11, map[string]uint32{"chaintracks": 11, "chaintracks-2": 1_000_000_001}), now)
+	if v.claimed != 11 || v.by != "chaintracks" || len(v.dropped) != 1 || !strings.Contains(v.dropped[0], "chaintracks-2") || v.known != 1_000_000_001 {
+		t.Fatalf("set aside: %+v", v)
 	}
-	// It stays aside whatever it claims next, and is said once.
-	if claimed, _, dropped, _ = g.read(st(12, map[string]uint32{"chaintracks": 12, "chaintracks-2": 1_000_000_002}), now.Add(time.Second)); claimed != 12 || len(dropped) != 0 {
-		t.Fatalf("still aside: %d %v", claimed, dropped)
+	// It stays aside while the tip stands, whatever it claims, and is said
+	// once.
+	if v = g.read(st(11, map[string]uint32{"chaintracks": 11, "chaintracks-2": 1_000_000_002}), now.Add(time.Second)); v.claimed != 11 || len(v.dropped) != 0 || len(v.aside) != 1 {
+		t.Fatalf("still aside: %+v", v)
 	}
-	// A claim the chain reached counts again.
-	if claimed, by, _, _ = g.read(st(12, map[string]uint32{"chaintracks": 12, "chaintracks-2": 12}), now.Add(2*time.Second)); claimed != 12 || len(g.aside) != 0 {
-		t.Fatalf("back: %d %q %v", claimed, by, g.aside)
+	// The tip moves: the claim counts again, and needs a whole new stall to
+	// be set aside.
+	now = now.Add(2 * time.Second)
+	if v = g.read(st(12, map[string]uint32{"chaintracks": 12, "chaintracks-2": 1_000_000_002}), now); v.claimed != 1_000_000_002 || len(v.aside) != 0 || len(g.aside) != 0 {
+		t.Fatalf("back when the tip moved: %+v", v)
+	}
+	if v = g.read(st(12, map[string]uint32{"chaintracks": 12, "chaintracks-2": 1_000_000_002}), now.Add(claimStale-time.Second)); v.claimed != 1_000_000_002 || len(v.aside) != 0 {
+		t.Fatalf("set aside before a new stall was over: %+v", v)
+	}
+	if v = g.read(st(12, map[string]uint32{"chaintracks": 12, "chaintracks-2": 1_000_000_002}), now.Add(claimStale)); v.claimed != 12 || len(v.dropped) != 1 {
+		t.Fatalf("a new stall: %+v", v)
+	}
+}
+
+// A chain that stalled once and moves again is not opened short of a claim:
+// the claim counts for as long as the tip moves toward it.
+func TestGateStaysShutWhileTheChainMovesTowardAClaim(t *testing.T) {
+	now := time.Unix(1_700_000_000, 0)
+	g := newGate(now, []string{"chaintracks"})
+	claims := func() map[string]uint32 { return map[string]uint32{"chaintracks": 900_000} }
+	if v := g.read(gateStats(800_000, claims()), now); v.claimed != 900_000 {
+		t.Fatalf("at first: %+v", v)
+	}
+	now = now.Add(claimStale)
+	if v := g.read(gateStats(800_000, claims()), now); v.by != "" || len(v.aside) != 1 || len(v.pending) != 0 {
+		t.Fatalf("after a stall: %+v", v)
+	}
+	// Sync goes on, 100,000 blocks behind: nothing is aside, at this tick or
+	// any later one while the tip moves.
+	for i := uint32(1); i <= 5; i++ {
+		now = now.Add(claimStale - time.Second)
+		v := g.read(gateStats(800_000+i, claims()), now)
+		if v.claimed != 900_000 || v.by != "chaintracks" || len(v.aside) != 0 || len(v.dropped) != 0 {
+			t.Fatalf("moving again, tick %d: %+v", i, v)
+		}
+	}
+}
+
+// A source in its first pass has said nothing yet: it is waited for, not
+// read as a source with no claim. One that stays silent under a tip that
+// does not move is set aside like a claim nothing backs.
+func TestGateWaitsForASourceInItsFirstPass(t *testing.T) {
+	now := time.Unix(1_700_000_000, 0)
+	g := newGate(now, []string{"chaintracks", "chaintracks-2"})
+	// One source is not there at all, the other has offered and not
+	// reported.
+	st := gateStats(5, nil)
+	st.Sources["chaintracks-2"] = tracker.SourceStats{Offered: 5}
+	v := g.read(st, now)
+	if len(v.pending) != 2 || v.by != "" || len(v.failed) != 0 {
+		t.Fatalf("first pass: %+v", v)
+	}
+	// The tip moves: still pending past the stall time.
+	st.Tip.Height = 6
+	now = now.Add(claimStale)
+	if v = g.read(st, now); len(v.pending) != 2 || len(v.aside) != 0 {
+		t.Fatalf("first pass, chain moving: %+v", v)
+	}
+	// A source at the first header that says so is not pending.
+	st.Sources["chaintracks"] = tracker.SourceStats{}
+	if v = g.read(st, now); len(v.pending) != 1 || v.by != "chaintracks" || v.claimed != 0 {
+		t.Fatalf("a source that reported: %+v", v)
+	}
+	// Silent for a whole stall: set aside.
+	now = now.Add(claimStale)
+	if v = g.read(st, now); len(v.pending) != 0 || len(v.dropped) != 1 || !strings.Contains(v.dropped[0], "chaintracks-2") {
+		t.Fatalf("silent for a stall: %+v", v)
+	}
+	// Every source failed: nothing pending, nothing claimed, the last claim
+	// is still known.
+	v = g.read(gateStats(6, map[string]uint32{"chaintracks": 40, "chaintracks-2": 30}, "chaintracks", "chaintracks-2"), now)
+	if v.by != "" || len(v.pending) != 0 || len(v.failed) != 2 || len(v.aside) != 0 || v.known != 40 {
+		t.Fatalf("all failed: %+v", v)
+	}
+}
+
+// logBuffer is a log a test reads while the bridge writes it.
+type logBuffer struct {
+	mu sync.Mutex
+	b  strings.Builder
+}
+
+func (l *logBuffer) Write(p []byte) (int, error) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.b.Write(p)
+}
+
+func (l *logBuffer) String() string {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.b.String()
+}
+
+// A source still in its first pass when the wait for the lanes is over
+// keeps the chain shut: the bridge starts, answers nothing, and opens when
+// the source has said where the chain is and the chain is there.
+func TestBuildFullStaysShutWhileASourceIsInItsFirstPass(t *testing.T) {
+	g := headers.Regtest().Genesis
+	up, err := headers.NewFull(headers.FullOptions{Params: headers.Regtest()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = up.Close() }()
+	for _, h := range regtest(t, g, 6) {
+		if err := up.Handle(context.Background(), h); err != nil {
+			t.Fatal(err)
+		}
+	}
+	inner := up.Handler("test")
+	release := make(chan struct{})
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		select {
+		case <-release:
+		case <-r.Context().Done():
+			return
+		}
+		inner.ServeHTTP(w, r)
+	}))
+	defer srv.Close()
+	var out logBuffer
+	c := config{headerSource: "chaintracks=" + srv.URL + "/chaintracks/v2", headerNetwork: "regtest", headerWarmTimeout: 100 * time.Millisecond}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	hc, err := buildHeaders(ctx, c, slog.New(slog.NewTextHandler(&out, nil)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer hc.close()
+	status := func(path string) int {
+		rec := httptest.NewRecorder()
+		hc.routes.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, path, nil))
+		return rec.Code
+	}
+	// Well past the wait for the lanes, and the source has said nothing.
+	time.Sleep(500 * time.Millisecond)
+	if got := status("/healthz"); got != http.StatusServiceUnavailable {
+		t.Fatalf("a source in its first pass: /healthz %d, want 503", got)
+	}
+	if got := status("/v1/root/1"); got != http.StatusServiceUnavailable {
+		t.Fatalf("a source in its first pass: a root %d, want 503", got)
+	}
+	if log := out.String(); strings.Contains(log, "NO HEADER SOURCE") {
+		t.Fatalf("a working source was called silent:\n%s", log)
+	}
+	close(release)
+	deadline := time.Now().Add(10 * time.Second)
+	for status("/healthz") != http.StatusOK {
+		if time.Now().After(deadline) {
+			t.Fatal("the source finished its pass and the chain stayed shut")
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	if got := status("/v1/root/6"); got != http.StatusOK {
+		t.Errorf("a held root: %d", got)
+	}
+	if got := status("/v1/root/7"); got != http.StatusNotFound {
+		t.Errorf("above the tip of a chain that caught up: %d, want 404", got)
+	}
+	if log := out.String(); !strings.Contains(log, "caught up") || strings.Contains(log, "NO HEADER SOURCE") {
+		t.Fatalf("log:\n%s", log)
+	}
+}
+
+// With every followed source failing, the bridge opens on what it holds
+// when the wait for the lanes is over, and says no source answered.
+func TestBuildFullOpensWhenEverySourceFailed(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		http.Error(w, "down", http.StatusInternalServerError)
+	}))
+	defer srv.Close()
+	var out logBuffer
+	c := config{headerSource: "chaintracks=" + srv.URL + "/chaintracks/v2", headerNetwork: "regtest", headerWarmTimeout: 100 * time.Millisecond}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	hc, err := buildHeaders(ctx, c, slog.New(slog.NewTextHandler(&out, nil)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer hc.close()
+	deadline := time.Now().Add(10 * time.Second)
+	for {
+		rec := httptest.NewRecorder()
+		hc.routes.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/healthz", nil))
+		if rec.Code == http.StatusOK {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("every source failed and the chain stayed shut:\n%s", out.String())
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	if log := out.String(); !strings.Contains(log, "NO HEADER SOURCE ANSWERED") || strings.Contains(log, "BACKS WHAT IT CLAIMS") {
+		t.Fatalf("log:\n%s", log)
 	}
 }
 
@@ -472,7 +674,8 @@ func TestBuildFullOpensPastAClaimNothingBacks(t *testing.T) {
 	c := config{headerSource: "chaintracks=" + srv.URL + "/chaintracks/v2", headerNetwork: "regtest", headerWarmTimeout: 100 * time.Millisecond}
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	hc, err := buildHeaders(ctx, c, quiet())
+	var out logBuffer
+	hc, err := buildHeaders(ctx, c, slog.New(slog.NewTextHandler(&out, nil)))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -498,6 +701,17 @@ func TestBuildFullOpensPastAClaimNothingBacks(t *testing.T) {
 	}
 	if got := status("/v1/root/6"); got != http.StatusOK {
 		t.Errorf("a held root: %d", got)
+	}
+	// Above the tip the chain cannot say: a source claimed more.
+	for _, path := range []string{"/v1/root/7", "/v1/root/900"} {
+		rec := httptest.NewRecorder()
+		hc.routes.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, path, nil))
+		if rec.Code != http.StatusServiceUnavailable || !strings.Contains(rec.Body.String(), "does not hold that yet") || strings.Contains(rec.Body.String(), "no such") {
+			t.Errorf("%s above the tip of a chain opened behind: %d %q, want 503", path, rec.Code, rec.Body.String())
+		}
+	}
+	if log := out.String(); !strings.Contains(log, "NO HEADER SOURCE BACKS WHAT IT CLAIMS") || strings.Contains(log, "NO HEADER SOURCE ANSWERED") {
+		t.Fatalf("log:\n%s", log)
 	}
 	if held, lag := gs.Gate(); held || lag != 0 {
 		t.Errorf("gate once open: %v %d", held, lag)

@@ -64,6 +64,9 @@ type Full struct {
 	hold atomic.Bool
 	// claimed is the height the followed sources say the chain goes to.
 	claimed atomic.Uint32
+	// known is the greatest height a followed source last claimed, whatever
+	// became of the source since.
+	known atomic.Uint32
 
 	observed, rejected, orphaned atomic.Uint64
 	answered, misses             atomic.Uint64
@@ -117,6 +120,12 @@ func (notYet) NotYet() bool { return true }
 
 // SetClaimed records the height the followed sources claim, for Gate.
 func (f *Full) SetClaimed(h uint32) { f.claimed.Store(h) }
+
+// SetKnown records the greatest height any followed source last claimed,
+// whether or not that source still counts. Once the chain answers, a height
+// above its tip and at or below this one is "cannot say" (503), not "no
+// such header": a source said the chain goes there.
+func (f *Full) SetKnown(h uint32) { f.known.Store(h) }
 
 // Gate reports whether the chain is held behind its sources, and how many
 // blocks the followed sources claim above the tip.
@@ -264,7 +273,7 @@ func (f *Full) Handler(version string) http.Handler {
 			next.ServeHTTP(w, r)
 			return
 		}
-		rec := &statusWriter{ResponseWriter: w}
+		rec := &statusWriter{ResponseWriter: w, behind: f.known.Load() > f.t.Tip().Height}
 		next.ServeHTTP(rec, r)
 		if rec.code == 0 || rec.code == http.StatusOK {
 			f.answered.Add(1)
@@ -274,14 +283,36 @@ func (f *Full) Handler(version string) http.Handler {
 	})
 }
 
+// statusWriter records the status of an answer. With behind set it turns
+// "no such header" (404) into "cannot say" (503): a source claimed a height
+// above the tip, so what the chain does not hold may yet exist.
 type statusWriter struct {
 	http.ResponseWriter
-	code int
+	code   int
+	behind bool
+	hushed bool // the route's own body is dropped: ours was written
 }
 
 func (s *statusWriter) WriteHeader(code int) {
 	s.code = code
+	if s.behind && code == http.StatusNotFound {
+		s.code, s.hushed = http.StatusServiceUnavailable, true
+		h := s.Header()
+		h.Del("Content-Length")
+		h.Set("Retry-After", "5")
+		h.Set("Content-Type", "application/json")
+		s.ResponseWriter.WriteHeader(http.StatusServiceUnavailable)
+		_, _ = s.ResponseWriter.Write([]byte(`{"error":"the chain does not hold that yet: a source claims more than it has given"}` + "\n"))
+		return
+	}
 	s.ResponseWriter.WriteHeader(code)
+}
+
+func (s *statusWriter) Write(b []byte) (int, error) {
+	if s.hushed {
+		return len(b), nil
+	}
+	return s.ResponseWriter.Write(b)
 }
 
 // Unwrap lets a route reach the connection's deadlines through this writer.
