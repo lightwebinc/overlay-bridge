@@ -7,6 +7,7 @@ import (
 	"log/slog"
 	"net/http"
 	"strings"
+	"sync"
 	"sync/atomic"
 
 	"github.com/bsv-blockchain/go-sdk/chainhash"
@@ -70,6 +71,37 @@ type Full struct {
 
 	observed, rejected, orphaned atomic.Uint64
 	answered, misses             atomic.Uint64
+
+	// The lane's headers with no parent held, one after another, under a
+	// tip that did not move: aheadTip is the tip they came under.
+	aheadMu  sync.Mutex
+	aheadRun int
+	aheadTip uint32
+}
+
+// LaneAheadAfter is how many headers in a row the lane brings with no parent
+// held, under a tip that does not move, before the chain is known to have
+// missed a block: one may be a header that came before its parent.
+const LaneAheadAfter = 2
+
+// LaneAhead reports whether the lane is bringing headers the chain cannot
+// connect: it missed a block, the lane brings each header once, and only a
+// source gives the block back. It ends when the tip moves.
+func (f *Full) LaneAhead() bool {
+	f.aheadMu.Lock()
+	defer f.aheadMu.Unlock()
+	return f.aheadRun >= LaneAheadAfter && f.aheadTip == f.t.Tip().Height
+}
+
+// laneOrphan counts one header of the lane's with no parent held.
+func (f *Full) laneOrphan() {
+	tip := f.t.Tip().Height
+	f.aheadMu.Lock()
+	defer f.aheadMu.Unlock()
+	if f.aheadTip != tip {
+		f.aheadTip, f.aheadRun = tip, 0
+	}
+	f.aheadRun++
 }
 
 var _ chaintracker.ChainTracker = (*Full)(nil)
@@ -165,6 +197,9 @@ func (f *Full) Handle(_ context.Context, hdr []byte) error {
 		return err
 	case errors.Is(err, tracker.ErrOrphan), errors.Is(err, tracker.ErrDeep), errors.Is(err, tracker.ErrFull):
 		f.orphaned.Add(1)
+		if errors.Is(err, tracker.ErrOrphan) {
+			f.laneOrphan()
+		}
 		return nil
 	}
 	f.rejected.Add(1)
@@ -255,6 +290,8 @@ func (f *Full) Handler(version string) http.Handler {
 				http.Error(w, "the chain has not passed its last checkpoint", http.StatusServiceUnavailable)
 			case f.hold.Load():
 				http.Error(w, "the chain has not caught up with its sources", http.StatusServiceUnavailable)
+			case f.LaneAhead():
+				http.Error(w, "the header lane is ahead of the chain: a block was missed, and a header source gives it back", http.StatusServiceUnavailable)
 			default:
 				_, _ = w.Write([]byte("ok"))
 			}
@@ -277,7 +314,7 @@ func (f *Full) Handler(version string) http.Handler {
 		// Only a height can be "not held yet": a hash the chain does not
 		// hold stays "no such header".
 		byHeight := strings.Contains(r.URL.Path, "/root/") || strings.Contains(r.URL.Path, "/header/height/")
-		rec := &statusWriter{ResponseWriter: w, behind: byHeight && f.known.Load() > f.t.Tip().Height}
+		rec := &statusWriter{ResponseWriter: w, behind: byHeight && (f.known.Load() > f.t.Tip().Height || f.LaneAhead())}
 		next.ServeHTTP(rec, r)
 		if rec.code == 0 || rec.code == http.StatusOK {
 			f.answered.Add(1)

@@ -41,9 +41,29 @@ type headerChain struct {
 	// failed is closed when the chain's storage fails; nil for a tail.
 	failed <-chan struct{}
 	close  func()
+	// wait returns when the chain has caught up with its sources or the
+	// wait for that is over; nil for a tail, which has nothing to wait for.
+	// The lane's headers are taken from the moment the chain is built.
+	wait func(context.Context) error
 }
 
+// buildHeaders opens the chain and waits for it, as a caller with no lane
+// to start in between does.
 func buildHeaders(ctx context.Context, c config, log *slog.Logger) (*headerChain, error) {
+	hc, err := openHeaders(ctx, c, log)
+	if err != nil || hc.wait == nil {
+		return hc, err
+	}
+	if err := hc.wait(ctx); err != nil {
+		hc.close()
+		return nil, err
+	}
+	return hc, nil
+}
+
+// openHeaders opens the chain and returns at once: its handle takes the
+// lane's headers from then on, and wait says when it may be asked.
+func openHeaders(ctx context.Context, c config, log *slog.Logger) (*headerChain, error) {
 	if c.headerSource != "" {
 		return buildFull(ctx, c, log)
 	}
@@ -345,7 +365,7 @@ func buildFull(ctx context.Context, c config, log *slog.Logger) (*headerChain, e
 		defer running.Done()
 		tick := time.NewTicker(50 * time.Millisecond)
 		defer tick.Stop()
-		held, warned := true, time.Time{}
+		held, warned, warnedAhead := true, time.Time{}, time.Time{}
 		for {
 			now := time.Now()
 			st := t.Stats()
@@ -399,6 +419,11 @@ func buildFull(ctx context.Context, c config, log *slog.Logger) (*headerChain, e
 					"height", st.Tip.Height, "claimed", v.claimed, "claimed_by", v.by, "sources_pending", strings.Join(v.pending, "; "),
 					"past_last_checkpoint", st.Ready, "sources_failed", failed, "sources_set_aside", strings.Join(v.aside, "; "))
 			}
+			if full.LaneAhead() && now.Sub(warnedAhead) >= gateWarnEvery {
+				warnedAhead = now
+				log.Warn("THE HEADER LANE IS AHEAD OF THE CHAIN: a block was missed, the lane brings headers with no parent held, and the tip stays until a header source gives the block back; /healthz answers 503 and a height above the tip is not answered",
+					"height", st.Tip.Height, "sources_failed", failed)
+			}
 			select {
 			case <-sctx.Done():
 				return
@@ -410,22 +435,25 @@ func buildFull(ctx context.Context, c config, log *slog.Logger) (*headerChain, e
 		}
 	}()
 	deadline := time.NewTimer(c.headerWarmTimeout)
-	defer deadline.Stop()
-	select {
-	case <-ctx.Done():
-		shut()
-		return nil, ctx.Err()
-	case <-opened:
-	case <-deadline.C:
-		close(gave)
-		// One more look: the gate says why it is shut, or opens on a chain
-		// no source spoke for.
+	wait := func(ctx context.Context) error {
+		defer deadline.Stop()
 		select {
+		case <-ctx.Done():
+			return ctx.Err()
 		case <-opened:
-		case <-time.After(200 * time.Millisecond):
+		case <-deadline.C:
+			close(gave)
+			// One more look: the gate says why it is shut, or opens on a
+			// chain no source spoke for.
+			select {
+			case <-opened:
+			case <-time.After(200 * time.Millisecond):
+			}
 		}
+		return nil
 	}
 	return &headerChain{
+		wait: wait,
 		handle: func(ctx context.Context, hdr []byte) error {
 			err := full.Handle(ctx, hdr)
 			if errors.Is(err, headers.ErrProofOfWork) || errors.Is(err, headers.ErrHeaderSize) {

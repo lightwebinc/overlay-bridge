@@ -296,11 +296,24 @@ rising while `overlay_bridge_header_tip_height` stays flat: check the
 sources at `/v1/sources` on the read API, where the lane's own offers are
 counted beside the others', by what became of them.
 
+**A lane ahead of the chain.** The header lane brings each header once, and a
+header whose parent is not held is not kept. So a chain that missed a block
+(the bridge was down when it was mined, and no source has given it since)
+connects nothing the lane brings after it. Two such headers in a row under
+a tip that does not move are taken as that: `/healthz` answers `503` with
+the reason, `overlay_bridge_header_lane_ahead` is `1`, a height above the
+tip answers `503` on the read API, a root above the tip stays "not yet",
+and a warning repeats every minute. It ends when the tip moves, which takes
+a source that answers. Alert on the gauge.
+
 **Catching up.** A chain that is behind does not hold a header that exists,
 and "no such header" would be a wrong answer. So until the chain has reached
 the height a followed source claims, the read API answers `503` on every
 route but `/v1/sources` and `/metrics`, and the bridge verifies no proof
-against it. The lanes wait for that up to `-header-warm-timeout`. Past it
+against it. The header lane is taken from the moment the bridge starts,
+before it waits for its engines or its sources, so a block mined in a wait
+is not missed; the object lanes and the read API wait for the chain up to
+`-header-warm-timeout`. Past it
 the bridge starts, still answering `503`, and opens by itself when the chain
 gets there, however long that takes; the log line says the height reached,
 the height claimed and the sources that failed or were set aside. A followed

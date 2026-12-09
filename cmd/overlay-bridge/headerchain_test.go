@@ -896,3 +896,93 @@ func TestAStoppedSourceIsStartedAgain(t *testing.T) {
 		t.Fatal("the source outlived the bridge")
 	}
 }
+
+// The lane's headers are taken from the moment the chain is opened, while
+// the bridge still waits for its sources: a block mined in that wait is a
+// header the lane brings once.
+func TestLaneHeadersAreTakenWhileTheBridgeWaits(t *testing.T) {
+	dead := httptest.NewServer(http.NotFoundHandler())
+	dead.Close() // nothing answers there
+	hs := regtest(t, headers.Regtest().Genesis, 2)
+	var out logBuffer
+	c := config{headerSource: "chaintracks=" + dead.URL + "/chaintracks/v2", headerNetwork: "regtest", headerWarmTimeout: 300 * time.Millisecond}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	hc, err := openHeaders(ctx, c, slog.New(slog.NewTextHandler(&out, nil)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer hc.close()
+	if err := hc.handle(ctx, hs[0]); err != nil { // in the wait
+		t.Fatal(err)
+	}
+	if err := hc.wait(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := hc.handle(ctx, hs[1]); err != nil {
+		t.Fatal(err)
+	}
+	if h, err := hc.tracker.CurrentHeight(ctx); err != nil || h != 2 {
+		t.Fatalf("tip %d, %v: the header of the wait was not taken\n%s", h, err, out.String())
+	}
+}
+
+// A chain that missed a block cannot connect what the lane brings after it:
+// that is said, at /healthz and for a height above the tip, until the tip
+// moves.
+func TestALaneAheadOfTheChainIsSaid(t *testing.T) {
+	dead := httptest.NewServer(http.NotFoundHandler())
+	dead.Close()
+	hs := regtest(t, headers.Regtest().Genesis, 4)
+	var out logBuffer
+	c := config{headerSource: "chaintracks=" + dead.URL + "/chaintracks/v2", headerNetwork: "regtest", headerWarmTimeout: 100 * time.Millisecond}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	hc, err := buildHeaders(ctx, c, slog.New(slog.NewTextHandler(&out, nil)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer hc.close()
+	status := func(path string) int {
+		rec := httptest.NewRecorder()
+		hc.routes.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, path, nil))
+		return rec.Code
+	}
+	deadline := time.Now().Add(10 * time.Second)
+	for status("/healthz") != http.StatusOK {
+		if time.Now().After(deadline) {
+			t.Fatalf("never opened:\n%s", out.String())
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	if err := hc.handle(ctx, hs[0]); err != nil {
+		t.Fatal(err)
+	}
+	// Block 2 is missed. One header with no parent may have come early.
+	if err := hc.handle(ctx, hs[2]); err != nil {
+		t.Fatal(err)
+	}
+	if got := status("/healthz"); got != http.StatusOK {
+		t.Fatalf("one header with no parent: /healthz %d", got)
+	}
+	if err := hc.handle(ctx, hs[3]); err != nil {
+		t.Fatal(err)
+	}
+	ahead := hc.stats.(interface{ LaneAhead() bool })
+	if !ahead.LaneAhead() || status("/healthz") != http.StatusServiceUnavailable {
+		t.Fatalf("two headers with no parent under a flat tip: ahead %v, /healthz %d", ahead.LaneAhead(), status("/healthz"))
+	}
+	if got := status("/v1/root/3"); got != http.StatusServiceUnavailable {
+		t.Errorf("a height above the tip while the lane is ahead: %d, want 503", got)
+	}
+	if got := status("/v1/root/1"); got != http.StatusOK {
+		t.Errorf("a held root: %d", got)
+	}
+	// The missed block comes: the tip moves, and that is over.
+	if err := hc.handle(ctx, hs[1]); err != nil {
+		t.Fatal(err)
+	}
+	if ahead.LaneAhead() || status("/healthz") != http.StatusOK {
+		t.Fatalf("after the tip moved: ahead %v, /healthz %d", ahead.LaneAhead(), status("/healthz"))
+	}
+}

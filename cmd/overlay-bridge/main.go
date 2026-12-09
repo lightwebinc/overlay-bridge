@@ -209,6 +209,27 @@ func run(c config, log *slog.Logger) error {
 	}
 	log.Info("ECDSA verifier", "sig_verifier", c.verifier())
 
+	// ---- headers: the chain tracker the engine verifies against. The chain
+	// and its lane come first, before anything waits: a block mined while
+	// the bridge waits for its engines or for its header sources is a
+	// header the lane brings once, and a chain that missed it cannot
+	// connect any header after it.
+	hc, err := openHeaders(ctx, c, log)
+	if err != nil {
+		return err
+	}
+	defer hc.close()
+	tasks := newGroup(ctx)
+	defer func() { // before the chain closes: the lane offers it no header after
+		tasks.cancel()
+		tasks.wg.Wait()
+	}()
+	headerLane := &lanes.Lane{
+		Name: "header", Class: objfmt.ClassBlockHeader, Addr: c.headerLane,
+		Handle: hc.handle, Log: log, MaxObject: headers.Size,
+	}
+	tasks.go_("header-lane", headerLane.Serve)
+
 	names := splitList(c.topics)
 	// With -topics-from engine the engines say what is carried. Asked before
 	// anything opens, so the lanes and the announcer start with their lists.
@@ -227,12 +248,13 @@ func run(c config, log *slog.Logger) error {
 	}
 	g := guard.New(c.guardTTL, c.guardEntries)
 
-	// ---- headers: the chain tracker the engine verifies against.
-	hc, err := buildHeaders(ctx, c, log)
-	if err != nil {
-		return err
+	// The chain catches up with its sources, or the wait for that ends,
+	// before an object is verified against it.
+	if hc.wait != nil {
+		if err := hc.wait(ctx); err != nil {
+			return err
+		}
 	}
-	defer hc.close()
 
 	// ---- feed: delivered objects become ordinary submits.
 	var submitter feed.DetailSubmitter
@@ -364,7 +386,6 @@ func run(c config, log *slog.Logger) error {
 		}
 	}
 
-	tasks := newGroup(ctx)
 	if submitter != nil && f.Workers > 0 {
 		// Engine submits run off the lane's read loop, so an engine stall
 		// never holds the delivery socket past the edge's write deadline.
@@ -416,12 +437,7 @@ func run(c config, log *slog.Logger) error {
 		Handle: f.Handle, Log: log, MaxObject: objectCeiling + objfmt.BEEFDeliveryHeaderSize,
 		SizeHistogram: true,
 	}
-	headerLane := &lanes.Lane{
-		Name: "header", Class: objfmt.ClassBlockHeader, Addr: c.headerLane,
-		Handle: hc.handle, Log: log, MaxObject: headers.Size,
-	}
 	tasks.go_("beef-lane", beefLane.Serve)
-	tasks.go_("header-lane", headerLane.Serve)
 	if hc.failed != nil {
 		// A chain whose storage failed takes no header and answers nothing:
 		// the bridge stops, and whatever runs it starts it again on a chain
