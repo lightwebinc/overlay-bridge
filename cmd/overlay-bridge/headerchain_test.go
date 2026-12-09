@@ -1,11 +1,13 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"encoding/binary"
 	"errors"
 	"io"
 	"log/slog"
+	"math/rand/v2"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -916,8 +918,15 @@ func TestLaneHeadersAreTakenWhileTheBridgeWaits(t *testing.T) {
 	if err := hc.handle(ctx, hs[0]); err != nil { // in the wait
 		t.Fatal(err)
 	}
+	// Time spent before the wait (the engines' topic wait) is not taken
+	// from it: the wait is counted from when it begins.
+	time.Sleep(2 * c.headerWarmTimeout)
+	began := time.Now()
 	if err := hc.wait(ctx); err != nil {
 		t.Fatal(err)
+	}
+	if took := time.Since(began); took < c.headerWarmTimeout {
+		t.Fatalf("the wait took %v, less than -header-warm-timeout %v", took, c.headerWarmTimeout)
 	}
 	if err := hc.handle(ctx, hs[1]); err != nil {
 		t.Fatal(err)
@@ -958,17 +967,52 @@ func TestALaneAheadOfTheChainIsSaid(t *testing.T) {
 	if err := hc.handle(ctx, hs[0]); err != nil {
 		t.Fatal(err)
 	}
-	// Block 2 is missed. One header with no parent may have come early.
-	if err := hc.handle(ctx, hs[2]); err != nil {
-		t.Fatal(err)
+	ahead := hc.stats.(interface{ LaneAhead() bool })
+	still := func(what string) {
+		t.Helper()
+		if ahead.LaneAhead() || status("/healthz") != http.StatusOK || status("/v1/root/3") != http.StatusNotFound {
+			t.Fatalf("%s: ahead %v, /healthz %d, /v1/root/3 %d", what, ahead.LaneAhead(), status("/healthz"), status("/v1/root/3"))
+		}
 	}
-	if got := status("/healthz"); got != http.StatusOK {
-		t.Fatalf("one header with no parent: /healthz %d", got)
+	// Junk with no parent carries no work of its own: it says nothing.
+	junk := [][]byte{make([]byte, headers.Size), bytes.Repeat([]byte{0xff}, headers.Size)}
+	r := rand.New(rand.NewPCG(1, 2))
+	for range 4 {
+		j := make([]byte, headers.Size)
+		for i := range j {
+			j[i] = byte(r.Uint32())
+		}
+		binary.LittleEndian.PutUint32(j[72:76], 0x1d00ffff) // a target no random hash meets
+		junk = append(junk, j)
 	}
+	for _, j := range junk {
+		if err := hc.handle(ctx, j); err != nil {
+			t.Fatal(err)
+		}
+	}
+	still("junk with no parent")
+	// Headers with work but older than the tip: a branch whose fork point
+	// was let go, not a missed block.
+	var past chain.Header
+	binary.LittleEndian.PutUint32(past[68:72], headers.Regtest().Genesis.Time()-100000)
+	past[4] = 1 // a parent nobody holds
+	for _, h := range regtest(t, past, 3) {
+		if err := hc.handle(ctx, h); err != nil {
+			t.Fatal(err)
+		}
+	}
+	still("old headers with no parent")
+	// Block 2 is missed. One header with no parent may have come early,
+	// and the same header delivered again is still one.
+	for range 3 {
+		if err := hc.handle(ctx, hs[2]); err != nil {
+			t.Fatal(err)
+		}
+	}
+	still("one header with no parent, delivered three times")
 	if err := hc.handle(ctx, hs[3]); err != nil {
 		t.Fatal(err)
 	}
-	ahead := hc.stats.(interface{ LaneAhead() bool })
 	if !ahead.LaneAhead() || status("/healthz") != http.StatusServiceUnavailable {
 		t.Fatalf("two headers with no parent under a flat tip: ahead %v, /healthz %d", ahead.LaneAhead(), status("/healthz"))
 	}

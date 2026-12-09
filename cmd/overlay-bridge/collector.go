@@ -59,7 +59,7 @@ var (
 	descClaimLag = prometheus.NewDesc("overlay_bridge_header_claim_lag",
 		"With -header-source: blocks the followed sources claim above the tip. A claim set aside is not counted.", nil, nil)
 	descLaneAhead = prometheus.NewDesc("overlay_bridge_header_lane_ahead",
-		"With -header-source: 1 while the lane brings headers the chain cannot connect under a tip that does not move (a block was missed; a header source gives it back), else 0.", nil, nil)
+		"With -header-source: 1 while the lane brings distinct headers with valid work, newer than the tip, that do not connect to it (a block may have been missed; a header source gives it back), else 0. Ends when the tip changes.", nil, nil)
 	descRoots = prometheus.NewDesc("overlay_bridge_tracker_roots_total",
 		"Roots answered, by where the answer came from: lane = a header this host received on its header lane; history = the anchor's answer for a height the lane could not have carried to this process (at or below the startup anchor, or pruned out of -header-window); fallback = the anchor's answer for a height the lane should have carried (a gap, a re-anchored parent, a lane that stopped); miss = no answer. Only fallback means verification has moved off the lane; chain = with -header-source, a header of the whole chain this host keeps and checked itself, whichever source proposed it (the other three are then zero).",
 		[]string{"source"}, nil)

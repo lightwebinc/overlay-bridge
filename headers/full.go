@@ -72,36 +72,68 @@ type Full struct {
 	observed, rejected, orphaned atomic.Uint64
 	answered, misses             atomic.Uint64
 
-	// The lane's headers with no parent held, one after another, under a
-	// tip that did not move: aheadTip is the tip they came under.
+	// The distinct lane headers with no parent held that carry their own
+	// work and are newer than the tip, under the tip aheadTip: the chain
+	// may have missed a block.
 	aheadMu  sync.Mutex
-	aheadRun int
-	aheadTip uint32
+	aheadTip chain.Hash
+	ahead    map[chain.Hash]struct{}
 }
 
-// LaneAheadAfter is how many headers in a row the lane brings with no parent
-// held, under a tip that does not move, before the chain is known to have
-// missed a block: one may be a header that came before its parent.
+// LaneAheadAfter is how many distinct headers the lane brings with no
+// parent held, each with its own work and newer than the tip, under a tip
+// that does not change, before the lane is said to be ahead: one may be a
+// header that came before its parent.
 const LaneAheadAfter = 2
 
-// LaneAhead reports whether the lane is bringing headers the chain cannot
-// connect: it missed a block, the lane brings each header once, and only a
-// source gives the block back. It ends when the tip moves.
+// LaneAhead reports whether the lane is bringing headers with valid work
+// that the chain cannot connect: most likely it missed a block, which the
+// lane brings once and only a source gives back. It ends when the tip
+// changes, by height or by hash.
 func (f *Full) LaneAhead() bool {
 	f.aheadMu.Lock()
 	defer f.aheadMu.Unlock()
-	return f.aheadRun >= LaneAheadAfter && f.aheadTip == f.t.Tip().Height
+	return len(f.ahead) >= LaneAheadAfter && f.aheadTip == f.t.Tip().Hash
 }
 
-// laneOrphan counts one header of the lane's with no parent held.
-func (f *Full) laneOrphan() {
-	tip := f.t.Tip().Height
+// laneOrphan weighs one header of the lane's with no parent held. Only a
+// header that could be a block above the tip counts: its hash meets the
+// target its own bits name, those bits are no easier than the network
+// allows, and its time is later than the tip's. A header that is junk, or
+// an old one whose fork point was let go, says nothing of a missed block.
+// The same header delivered twice counts once.
+func (f *Full) laneOrphan(h *chain.Header) {
+	tip := f.t.Tip()
+	if !ownWork(f.t.Params(), h) || h.Time() <= tip.Header.Time() {
+		return
+	}
 	f.aheadMu.Lock()
 	defer f.aheadMu.Unlock()
-	if f.aheadTip != tip {
-		f.aheadTip, f.aheadRun = tip, 0
+	if f.ahead == nil || f.aheadTip != tip.Hash {
+		f.aheadTip, f.ahead = tip.Hash, map[chain.Hash]struct{}{}
 	}
-	f.aheadRun++
+	if len(f.ahead) < LaneAheadAfter {
+		f.ahead[h.Hash()] = struct{}{}
+	}
+}
+
+// ownWork reports whether a header carries the work its bits claim, at bits
+// the network allows: what can be checked of a header with no parent.
+func ownWork(p *chain.Params, h *chain.Header) bool {
+	target, err := chain.Target(h.Bits())
+	if err != nil {
+		return false
+	}
+	for _, floor := range []uint32{p.PowLimit, p.MinBits} {
+		if floor == 0 {
+			continue
+		}
+		easiest, err := chain.Target(floor)
+		if err != nil || target.Cmp(easiest) > 0 {
+			return false
+		}
+	}
+	return chain.Meets(h.Hash(), target)
 }
 
 var _ chaintracker.ChainTracker = (*Full)(nil)
@@ -188,7 +220,8 @@ func (f *Full) Handle(_ context.Context, hdr []byte) error {
 		f.rejected.Add(1)
 		return ErrHeaderSize
 	}
-	_, err := f.t.Offer(chain.Header(hdr), LaneSource)
+	h := chain.Header(hdr)
+	_, err := f.t.Offer(h, LaneSource)
 	switch {
 	case err == nil:
 		f.observed.Add(1)
@@ -198,7 +231,7 @@ func (f *Full) Handle(_ context.Context, hdr []byte) error {
 	case errors.Is(err, tracker.ErrOrphan), errors.Is(err, tracker.ErrDeep), errors.Is(err, tracker.ErrFull):
 		f.orphaned.Add(1)
 		if errors.Is(err, tracker.ErrOrphan) {
-			f.laneOrphan()
+			f.laneOrphan(&h)
 		}
 		return nil
 	}
@@ -291,7 +324,7 @@ func (f *Full) Handler(version string) http.Handler {
 			case f.hold.Load():
 				http.Error(w, "the chain has not caught up with its sources", http.StatusServiceUnavailable)
 			case f.LaneAhead():
-				http.Error(w, "the header lane is ahead of the chain: a block was missed, and a header source gives it back", http.StatusServiceUnavailable)
+				http.Error(w, "the header lane brings headers with valid work that do not connect to the chain: a block may have been missed, and a header source gives it back", http.StatusServiceUnavailable)
 			default:
 				_, _ = w.Write([]byte("ok"))
 			}

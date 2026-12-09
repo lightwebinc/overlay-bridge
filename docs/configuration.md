@@ -299,12 +299,18 @@ counted beside the others', by what became of them.
 **A lane ahead of the chain.** The header lane brings each header once, and a
 header whose parent is not held is not kept. So a chain that missed a block
 (the bridge was down when it was mined, and no source has given it since)
-connects nothing the lane brings after it. Two such headers in a row under
-a tip that does not move are taken as that: `/healthz` answers `503` with
-the reason, `overlay_bridge_header_lane_ahead` is `1`, a height above the
-tip answers `503` on the read API, a root above the tip stays "not yet",
-and a warning repeats every minute. It ends when the tip moves, which takes
-a source that answers. Alert on the gauge.
+connects nothing the lane brings after it. Two distinct headers with valid
+work that do not connect, under a tip that does not change, are taken as
+that: `/healthz` answers `503` with the reason,
+`overlay_bridge_header_lane_ahead` is `1`, a height above the tip answers
+`503` on the read API, a root above the tip stays "not yet", and a warning
+repeats every minute. A header counts only if its hash meets the target its
+own bits name, those bits are no easier than the network allows, and its
+time is later than the tip's; the same header delivered twice counts once.
+So junk, replays and old headers whose fork point was let go do not count.
+It ends when the tip changes, by height or by hash, which takes a source
+that answers. Alert on the gauge. On a regression-test chain any header has
+valid work, so there anyone who can write to the lane can raise it.
 
 **Catching up.** A chain that is behind does not hold a header that exists,
 and "no such header" would be a wrong answer. So until the chain has reached
@@ -313,7 +319,8 @@ route but `/v1/sources` and `/metrics`, and the bridge verifies no proof
 against it. The header lane is taken from the moment the bridge starts,
 before it waits for its engines or its sources, so a block mined in a wait
 is not missed; the object lanes and the read API wait for the chain up to
-`-header-warm-timeout`. Past it
+`-header-warm-timeout`, counted from when that wait begins, after the
+engines' topic wait. Past it
 the bridge starts, still answering `503`, and opens by itself when the chain
 gets there, however long that takes; the log line says the height reached,
 the height claimed and the sources that failed or were set aside. A followed

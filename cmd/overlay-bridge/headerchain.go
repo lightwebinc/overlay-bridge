@@ -421,7 +421,7 @@ func buildFull(ctx context.Context, c config, log *slog.Logger) (*headerChain, e
 			}
 			if full.LaneAhead() && now.Sub(warnedAhead) >= gateWarnEvery {
 				warnedAhead = now
-				log.Warn("THE HEADER LANE IS AHEAD OF THE CHAIN: a block was missed, the lane brings headers with no parent held, and the tip stays until a header source gives the block back; /healthz answers 503 and a height above the tip is not answered",
+				log.Warn("THE HEADER LANE IS AHEAD OF THE CHAIN: it brings headers with valid work that do not connect, so a block may have been missed; the tip stays until a header source gives it back; /healthz answers 503 and a height above the tip is not answered",
 					"height", st.Tip.Height, "sources_failed", failed)
 			}
 			select {
@@ -434,8 +434,10 @@ func buildFull(ctx context.Context, c config, log *slog.Logger) (*headerChain, e
 			}
 		}
 	}()
-	deadline := time.NewTimer(c.headerWarmTimeout)
+	// The wait for the lanes is counted from when it begins, as before the
+	// chain was opened ahead of the engines' topic wait.
 	wait := func(ctx context.Context) error {
+		deadline := time.NewTimer(c.headerWarmTimeout)
 		defer deadline.Stop()
 		select {
 		case <-ctx.Done():
