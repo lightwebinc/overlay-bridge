@@ -20,8 +20,8 @@ github.com/kylelemons/godebug v1.1.0 h1:RPNrshWIDI6G2gRW9EHilWtl7Z6Sb1BR0xunSBf0
 github.com/kylelemons/godebug v1.1.0/go.mod h1:9/0rRGxNHcop5bhtWyNeEfOS8JIWk580+fNqagV/RAw=
 github.com/lightwebinc/bheader v0.1.1 h1:DDLTTgUO6eLOU3uIPh9UFWtPvfq/4qR34rWI1NxcUSs=
 github.com/lightwebinc/bheader v0.1.1/go.mod h1:dpliImxwOtJYTlX5XXMcp5Tuc/ISDWl3eUQk/akdOms=
-github.com/lightwebinc/shard-common v0.28.0 h1:XaS6nsqv18qEZcaCrnUnOC5chkun1jgmzT0Xd8Tz1CU=
-github.com/lightwebinc/shard-common v0.28.0/go.mod h1:OVCKu7VRtlhDOTb5n/FkDf15xkovglBGLF0quWTjt9U=
+github.com/lightwebinc/shard-common v0.29.0 h1:GPQ5NTDBh1tJRk8m1zpykYcCM0fUrnPlirNxwRNLHjQ=
+github.com/lightwebinc/shard-common v0.29.0/go.mod h1:OVCKu7VRtlhDOTb5n/FkDf15xkovglBGLF0quWTjt9U=
 github.com/lightwebinc/teranode-bridge v0.13.5 h1:fAVWetWmg98a51SAXeSy4IE/6INtHv0jdtA2ToZ8kMc=
 github.com/lightwebinc/teranode-bridge v0.13.5/go.mod h1:f7KGynq4rnV8sVhogGFBMcaiRZXr8hLDj8QC5WSQ49s=
 github.com/mrz1836/go-whatsonchain v1.4.0 h1:dUIQB8F8gwim8fUjdjdq6eSJ/ii0XAFVG32KEEyIUMc=
