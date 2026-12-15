@@ -55,7 +55,7 @@ var (
 	descTip = prometheus.NewDesc("overlay_bridge_header_tip_height",
 		"Best chained block height. A flat value with a live lane is the outage signature.", nil, nil)
 	descGate = prometheus.NewDesc("overlay_bridge_header_gate_held",
-		"With -header-source: 1 while the chain is held behind its sources (the read API answers 503 and nothing is verified), 0 once it answers.", nil, nil)
+		"With -header-source: 1 while the chain is held behind its sources (the read API answers 503 but for a height the chain holds, and nothing is verified), 0 once it answers.", nil, nil)
 	descClaimLag = prometheus.NewDesc("overlay_bridge_header_claim_lag",
 		"With -header-source: blocks the followed sources claim above the tip. A claim set aside is not counted.", nil, nil)
 	descLaneAhead = prometheus.NewDesc("overlay_bridge_header_lane_ahead",

@@ -304,7 +304,8 @@ func (g *gate) read(st tracker.Stats, now time.Time) gateView {
 }
 
 // buildFull opens the whole chain and starts its sources. The chain answers
-// nothing (503 on the read API, an error to the bridge's own verification)
+// nothing above its tip (503 on the read API but for a height it holds, an
+// error to the bridge's own verification)
 // until it has reached the height a source it follows claims: a chain that
 // is behind would answer "no such header" for a block that exists. It waits
 // for that up to -header-warm-timeout before the lanes open; past it the
@@ -415,7 +416,7 @@ func buildFull(ctx context.Context, c config, log *slog.Logger) (*headerChain, e
 				close(opened)
 			case waited && now.Sub(warned) >= gateWarnEvery:
 				warned = now
-				log.Warn("header chain still behind its sources: the read API answers 503 and nothing is verified until it has caught up",
+				log.Warn("header chain still behind its sources: the read API answers 503 above the tip and nothing is verified until it has caught up",
 					"height", st.Tip.Height, "claimed", v.claimed, "claimed_by", v.by, "sources_pending", strings.Join(v.pending, "; "),
 					"past_last_checkpoint", st.Ready, "sources_failed", failed, "sources_set_aside", strings.Join(v.aside, "; "))
 			}

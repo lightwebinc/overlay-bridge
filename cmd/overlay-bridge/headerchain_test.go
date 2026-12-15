@@ -177,7 +177,7 @@ func TestHeaderChainFlags(t *testing.T) {
 }
 
 // A source that says the chain goes further than it has given: the bridge
-// answers nothing until the chain gets there, on a private chain's profile.
+// answers nothing above its tip until the chain gets there, on a private chain's profile.
 func TestBuildFullAnswersNothingWhileBehind(t *testing.T) {
 	dir := t.TempDir()
 	profile := filepath.Join(dir, "lab.json")
@@ -226,9 +226,13 @@ func TestBuildFullAnswersNothingWhileBehind(t *testing.T) {
 	}
 	var root chainhash.Hash
 	copy(root[:], hs[4][36:68])
-	// Height 5 is held and 11 is not: neither is answered, because the
-	// chain cannot tell "not held yet" from "no such header".
-	for _, path := range []string{"/v1/root/5", "/v1/root/11", "/v1/tip", "/chaintracks/v2/height", "/healthz"} {
+	// Height 5 is held and is answered from the chain. Height 11 is not:
+	// the chain cannot tell "not held yet" from "no such header" there, nor
+	// say where the tip is.
+	if got := status("/v1/root/5"); got != http.StatusOK {
+		t.Errorf("a held root while behind: %d, want 200", got)
+	}
+	for _, path := range []string{"/v1/root/11", "/v1/tip", "/chaintracks/v2/height", "/healthz"} {
 		if got := status(path); got != http.StatusServiceUnavailable {
 			t.Errorf("%s while behind: %d, want 503", path, got)
 		}

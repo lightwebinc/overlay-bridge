@@ -154,7 +154,8 @@ func TestFullTakesTheLaneAndAnswers(t *testing.T) {
 	// Held behind its sources, the chain cannot say.
 	f.Hold(true)
 	getJSON(t, srv.URL+"/healthz", 503)
-	getJSON(t, srv.URL+"/v1/root/2", 503)
+	getJSON(t, srv.URL+"/v1/tip", 503)
+	getJSON(t, srv.URL+"/v1/root/99", 503)
 	if ok, err := f.IsValidRootForHeight(context.Background(), rootOf(hs[1]), 2); ok || !errors.Is(err, ErrBehind) {
 		t.Fatalf("held: %v, %v", ok, err)
 	}
@@ -386,4 +387,66 @@ func TestAnAheadHeaderIsNoEasierThanTheTipAllows(t *testing.T) {
 	if !targetAllowed(rt, rt.PowLimit, rt.PowLimit) {
 		t.Error("regtest: a header at the limit under a tip at the limit")
 	}
+}
+
+// Held behind its sources, the chain still answers a height it holds: only a
+// height above its tip is "cannot say". What is not asked by height waits.
+func TestFullHeldAnswersTheHeightsItHolds(t *testing.T) {
+	ctx := context.Background()
+	f := newFull(t, "")
+	defer func() { _ = f.Close() }()
+	hs := regtestChain(t, Regtest().Genesis, 5, 1)
+	for i, h := range hs {
+		if err := f.Handle(ctx, h); err != nil {
+			t.Fatalf("header %d: %v", i+1, err)
+		}
+	}
+	srv := httptest.NewServer((&API{Routes: f.Handler("test")}).Handler())
+	defer srv.Close()
+
+	f.SetClaimed(9)
+	f.SetKnown(9)
+	f.Hold(true)
+	if held, lag := f.Gate(); !held || lag != 4 {
+		t.Fatalf("gate: held %v, lag %d", held, lag)
+	}
+	before := f.Stats()
+	if v := getJSON(t, srv.URL+"/v1/root/3", 200); v["merkleRoot"] != rootOf(hs[2]).String() {
+		t.Fatalf("held, a root below the tip: %v", v)
+	}
+	if v := getJSON(t, srv.URL+"/v1/root/5", 200); v["merkleRoot"] != rootOf(hs[4]).String() {
+		t.Fatalf("held, the root at the tip: %v", v)
+	}
+	if v := getJSON(t, srv.URL+"/v1/header/height/0", 200); v["height"] != float64(0) {
+		t.Fatalf("held, the first header: %v", v)
+	}
+	if v := getJSON(t, srv.URL+"/chaintracks/v2/header/height/2", 200); v["hash"] != hashOf(hs[1]).String() {
+		t.Fatalf("held, a chaintracks header below the tip: %v", v)
+	}
+	// Above the tip the block may exist: not 404, and asked again.
+	for _, p := range []string{"/v1/root/6", "/v1/root/99", "/v1/header/height/6", "/chaintracks/v2/header/height/6"} {
+		resp, err := http.Get(srv.URL + p) //nolint:noctx // a test server
+		if err != nil {
+			t.Fatal(err)
+		}
+		_ = resp.Body.Close()
+		if resp.StatusCode != 503 || resp.Header.Get("Retry-After") == "" {
+			t.Fatalf("held, %s: %d, Retry-After %q", p, resp.StatusCode, resp.Header.Get("Retry-After"))
+		}
+	}
+	// The tip is known to be behind, and a hash not held may yet come.
+	getJSON(t, srv.URL+"/v1/tip", 503)
+	getJSON(t, srv.URL+"/v1/header/"+hashOf(hs[4]).String(), 503)
+	getJSON(t, srv.URL+"/healthz", 503)
+	if st := f.Stats(); st.FromChain != before.FromChain+4 || st.Misses != before.Misses+5 {
+		t.Fatalf("held: answered %d, misses %d, from %d and %d", st.FromChain, st.Misses, before.FromChain, before.Misses)
+	}
+
+	// Open, with a claim still above the tip: the same answers by height.
+	f.Hold(false)
+	getJSON(t, srv.URL+"/v1/root/3", 200)
+	getJSON(t, srv.URL+"/v1/root/6", 503)
+	// No claim above the tip: "no such header" again.
+	f.SetKnown(5)
+	getJSON(t, srv.URL+"/v1/root/6", 404)
 }
