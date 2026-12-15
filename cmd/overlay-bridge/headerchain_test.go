@@ -766,7 +766,9 @@ func TestBuildFullOpensWhenEverySourceFailed(t *testing.T) {
 // for good: its claim is set aside and the chain answers from what it holds.
 func TestBuildFullOpensPastAClaimNothingBacks(t *testing.T) {
 	old, oldWarn := claimStale, gateWarnEvery
-	claimStale, gateWarnEvery = 300*time.Millisecond, 50*time.Millisecond
+	// The window has to outlast buildHeaders and the first /healthz under a
+	// loaded -race runner: at 300ms CI saw the claim already set aside (200).
+	claimStale, gateWarnEvery = 2*time.Second, 50*time.Millisecond
 	defer func() { claimStale, gateWarnEvery = old, oldWarn }()
 	g := headers.Regtest().Genesis
 	up, err := headers.NewFull(headers.FullOptions{Params: headers.Regtest()})
