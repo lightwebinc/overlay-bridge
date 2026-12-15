@@ -3,7 +3,7 @@ module github.com/lightwebinc/overlay-bridge
 go 1.27.2
 
 require (
-	github.com/bsv-blockchain/go-sdk v1.7.11
+	github.com/bsv-blockchain/go-sdk v1.7.12
 	github.com/decred/dcrd/dcrec/secp256k1/v4 v4.4.1
 	github.com/lightwebinc/bheader v0.1.1
 	github.com/lightwebinc/shard-common v0.29.1
@@ -21,6 +21,6 @@ require (
 	github.com/pkg/errors v0.9.1 // indirect
 	github.com/prometheus/common v0.72.0 // indirect
 	github.com/prometheus/procfs v0.22.0 // indirect
-	golang.org/x/crypto v0.59.0 // indirect
+	golang.org/x/crypto v0.60.0 // indirect
 	google.golang.org/protobuf v1.36.12 // indirect
 )
