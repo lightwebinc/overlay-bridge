@@ -263,7 +263,7 @@ keeps the whole chain instead, on the tracker of
 | Competing headers | the greater height wins | the most cumulative work wins |
 | A restart | starts again at the anchor's tip, in memory | with `-header-dir`, the chain is read from disk and checked again; the sources bring what was missed |
 | The read API | `/v1/tip`, `/v1/root/{height}`, `/v1/header/{hash}`, two chaintracks routes | the same, and the rest of chaintracks v2 with its event streams and the routes a BRC-100 wallet's chain tracker calls |
-| "Cannot say" | not told apart from "not found" | `503` while the chain has not passed its last checkpoint, has not caught up with its sources, or lost its storage; `404` for a header the chain does not hold |
+| "Cannot say" | not told apart from "not found" | `503` while the chain has not passed its last checkpoint, has not caught up with its sources (but for a height it holds), or lost its storage; `404` for a header the chain does not hold |
 | `overlay_bridge_tracker_roots_total` | `lane`, `history`, `fallback`, `miss` | `chain`, `miss` |
 
 The network is always said, with `-header-network`: `main`, `test`,
@@ -319,12 +319,15 @@ write to the lane can raise it; that is a property of the lab chain.
 and "no such header" would be a wrong answer. So until the chain has reached
 the height a followed source claims, the read API answers `503` on every
 route but `/v1/sources` and `/metrics`, and the bridge verifies no proof
-against it. The header lane is taken from the moment the bridge starts,
+against it. A lookup by height is the exception: being behind makes what is
+above the tip unknown, not what is below it, so a root or a header asked by
+a height at or below the tip is answered from the chain, and only a height
+above the tip answers `503`. The header lane is taken from the moment the bridge starts,
 before it waits for its engines or its sources, so a block mined in a wait
 is not missed; the object lanes and the read API wait for the chain up to
 `-header-warm-timeout`, counted from when that wait begins, after the
 engines' topic wait. Past it
-the bridge starts, still answering `503`, and opens by itself when the chain
+the bridge starts, still answering `503` above its tip, and opens by itself when the chain
 gets there, however long that takes; the log line says the height reached,
 the height claimed and the sources that failed or were set aside. A followed
 source still in its first pass, which has not reported yet, is waited for

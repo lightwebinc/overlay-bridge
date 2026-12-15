@@ -180,8 +180,9 @@ var ErrBehind = errors.New("headers: the chain has not caught up with its source
 
 // Hold stops (true) or starts (false) the chain answering. A chain that is
 // behind holds no header at a height that exists, and "no such header"
-// would be a wrong answer there: while held, the read API answers 503 and
-// IsValidRootForHeight an error. Headers are taken as ever.
+// would be a wrong answer there: while held, the read API answers 503 but
+// for a height the chain holds, and IsValidRootForHeight an error. Headers
+// are taken as ever.
 func (f *Full) Hold(on bool) { f.hold.Store(on) }
 
 // NearTip is how close to the tip a root that does not match is "not yet"
@@ -326,7 +327,9 @@ func (f *Full) WarmStats() WarmStats { return WarmStats{Done: true} }
 // routes a wallet's chain tracker setting calls. It keeps "this chain has
 // no such header" (404) apart from "this chain cannot say" (503): the
 // second is the answer to every route while the chain has not passed its
-// last checkpoint, is held behind its sources, or lost its storage.
+// last checkpoint or lost its storage. Held behind its sources, a lookup by
+// height at or below the tip is answered from the chain; a height above the
+// tip and every other route are "cannot say".
 //
 // /healthz answers "ok" as a Store's does, and 503 with the reason when the
 // chain cannot say. /metrics and /v1/sources always answer: they are how an
@@ -354,8 +357,15 @@ func (f *Full) Handler(version string) http.Handler {
 			}
 			return
 		}
-		if f.hold.Load() {
-			if strings.Contains(r.URL.Path, "/root/") || strings.Contains(r.URL.Path, "/header/") {
+		lookup := strings.Contains(r.URL.Path, "/root/") || strings.Contains(r.URL.Path, "/header/")
+		// Only a height can be "not held yet": a hash the chain does not
+		// hold stays "no such header".
+		byHeight := strings.Contains(r.URL.Path, "/root/") || strings.Contains(r.URL.Path, "/header/height/")
+		held := f.hold.Load()
+		// Held, the chain still answers a height it holds: being behind
+		// makes what is above the tip unknown, not what is below it.
+		if held && !byHeight {
+			if lookup {
 				f.misses.Add(1)
 			}
 			w.Header().Set("Retry-After", "5")
@@ -364,14 +374,11 @@ func (f *Full) Handler(version string) http.Handler {
 			_, _ = w.Write([]byte(`{"error":"the chain has not caught up with its sources yet"}` + "\n"))
 			return
 		}
-		if !strings.Contains(r.URL.Path, "/root/") && !strings.Contains(r.URL.Path, "/header/") {
+		if !lookup {
 			next.ServeHTTP(w, r)
 			return
 		}
-		// Only a height can be "not held yet": a hash the chain does not
-		// hold stays "no such header".
-		byHeight := strings.Contains(r.URL.Path, "/root/") || strings.Contains(r.URL.Path, "/header/height/")
-		rec := &statusWriter{ResponseWriter: w, behind: byHeight && (f.known.Load() > f.t.Tip().Height || f.LaneAhead())}
+		rec := &statusWriter{ResponseWriter: w, behind: byHeight && (held || f.known.Load() > f.t.Tip().Height || f.LaneAhead())}
 		next.ServeHTTP(rec, r)
 		if rec.code == 0 || rec.code == http.StatusOK {
 			f.answered.Add(1)
@@ -383,7 +390,8 @@ func (f *Full) Handler(version string) http.Handler {
 
 // statusWriter records the status of an answer. With behind set it turns
 // "no such header" (404) into "cannot say" (503): a source claimed a height
-// above the tip, so what the chain does not hold may yet exist.
+// above the tip, so what the chain does not hold may yet exist. A height the
+// chain holds is answered as it is.
 type statusWriter struct {
 	http.ResponseWriter
 	code   int
