@@ -141,12 +141,13 @@ func TestAnnouncerOffByDefault(t *testing.T) {
 
 func TestAnnouncerRejectsBadFlags(t *testing.T) {
 	cases := map[string]config{
-		"-interest-upstream": {interestUpstream: "nonsense", interestBind: "[::]:0"},
-		"address and a port": {interestUpstream: "[::]:8729", interestBind: "[::]:0"},
-		"-interest-bind":     {interestUpstream: "[::1]:8729", interestBind: "nonsense"},
-		"-interest-lifetime": {interestUpstream: "[::1]:8729", interestBind: "[::]:0", interestLifetime: 1500 * time.Millisecond},
-		"at most":            {interestUpstream: "[::1]:8729", interestBind: "[::]:0", interestLifetime: maxLifetime + time.Second},
-		"sends IPv6 only":    {interestUpstream: "192.0.2.1:8729", interestBind: "[2001:db8::1]:0"},
+		"-interest-upstream":       {interestUpstream: "nonsense", interestBind: "[::]:0"},
+		"address and a port":       {interestUpstream: "[::]:8729", interestBind: "[::]:0"},
+		"-interest-bind":           {interestUpstream: "[::1]:8729", interestBind: "nonsense"},
+		"-interest-key-file needs": {interestKeyFile: "/nonexistent", interestBind: "[::]:0"},
+		"-interest-lifetime":       {interestUpstream: "[::1]:8729", interestBind: "[::]:0", interestLifetime: 1500 * time.Millisecond},
+		"at most":                  {interestUpstream: "[::1]:8729", interestBind: "[::]:0", interestLifetime: maxLifetime + time.Second},
+		"sends IPv6 only":          {interestUpstream: "192.0.2.1:8729", interestBind: "[2001:db8::1]:0"},
 		// A delivery address is named to the hop the bridge announces to, so
 		// without one it would be dropped in silence.
 		"needs -interest-upstream":               {interestBind: "[::]:0", interestDeliver: "[2001:db8::1]:9171"},
@@ -665,6 +666,12 @@ func TestLoadInterestKey(t *testing.T) {
 	}
 	if _, _, err := loadInterestKey(write("short", "abcd", 0o600)); err == nil || !strings.Contains(err.Error(), "32-byte") {
 		t.Fatalf("short key: %v", err)
+	}
+	for _, bad := range []string{strings.Repeat("00", 32), strings.Repeat("ff", 32)} {
+		if _, _, err := loadInterestKey(write("range", bad, 0o600)); err == nil {
+			t.Fatalf("key %s.. outside [1, N-1] accepted", bad[:8])
+		}
+		_ = os.Remove(filepath.Join(dir, "range"))
 	}
 	if _, _, err := loadInterestKey(filepath.Join(dir, "missing")); err == nil {
 		t.Fatal("missing file accepted")

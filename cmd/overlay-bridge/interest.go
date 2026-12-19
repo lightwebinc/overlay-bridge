@@ -3,9 +3,11 @@ package main
 import (
 	"context"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
+	"math/big"
 	"net"
 	"net/netip"
 	"os"
@@ -86,6 +88,9 @@ func newAnnouncer(c config, names []string, log *slog.Logger) (*announcer, error
 	if strings.TrimSpace(c.interestUpstream) == "" {
 		if strings.TrimSpace(c.interestDeliver) != "" {
 			return nil, fmt.Errorf("-interest-deliver-to needs -interest-upstream: the address is named to the hop the bridge announces to")
+		}
+		if c.interestKeyFile != "" {
+			return nil, fmt.Errorf("-interest-key-file needs -interest-upstream: the key signs what the bridge announces there")
 		}
 		return nil, nil
 	}
@@ -405,11 +410,12 @@ type edgeWatch struct {
 	noted    map[netip.AddrPort]bool   // its silence has been logged
 	warned   bool                      // the last look found no edge answering
 	refused  map[netip.AddrPort]uint64 // signature refusals already logged
+	signErrs map[netip.AddrPort]uint64 // signing failures already logged
 }
 
 func newEdgeWatch(log *slog.Logger) *edgeWatch {
 	return &edgeWatch{log: log, answered: map[netip.AddrPort]bool{}, noted: map[netip.AddrPort]bool{},
-		refused: map[netip.AddrPort]uint64{}}
+		refused: map[netip.AddrPort]uint64{}, signErrs: map[netip.AddrPort]uint64{}}
 }
 
 func (w *edgeWatch) step(ups []interest.UpstreamInfo) {
@@ -434,6 +440,12 @@ func (w *edgeWatch) step(ups []interest.UpstreamInfo) {
 			w.log.Warn("TOPIC INTEREST: the edge refused this bridge's signature", "upstream", addr,
 				"consequence", "nothing this bridge announces is applied there",
 				"fix", "register the key -interest-key-file holds for the tunnel, or set -interest-key-file if the tunnel takes signed interest only")
+		}
+		if n := u.Stats.SignErrors; n > w.signErrs[u.Addr] {
+			w.signErrs[u.Addr] = n
+			w.log.Warn("TOPIC INTEREST: this bridge could not sign an interest message", "upstream", addr,
+				"consequence", "the message was not sent",
+				"fix", "replace the key in -interest-key-file")
 		}
 		switch {
 		case u.Reachable:
@@ -567,6 +579,11 @@ func loadInterestKey(path string) (func([]byte) ([]byte, error), string, error) 
 		return nil, "", fmt.Errorf("-interest-key-file: %w", err)
 	}
 	raw, err := hex.DecodeString(strings.TrimSpace(string(b)))
+	// A private key is a scalar in [1, N-1]: zero, or N and above, would load
+	// and sign, under a public key no one can usefully register.
+	if k := new(big.Int).SetBytes(raw); err == nil && (k.Sign() == 0 || k.Cmp(ec.S256().N) >= 0) {
+		err = errors.New("not a valid secp256k1 private key")
+	}
 	if err != nil || len(raw) != 32 {
 		return nil, "", fmt.Errorf("-interest-key-file %s: want a 32-byte private key in hex", path)
 	}
