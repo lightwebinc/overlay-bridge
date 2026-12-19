@@ -81,6 +81,7 @@ The protocol is a draft and its wire may still change.
 | `-interest-lifetime` | `0` | the lifetime to ask for, in whole seconds. `0` asks for the edge's default |
 | `-interest-withdraw-on-exit` | `false` | withdraw on exit, so the edge stops delivering announced topics at once. Leave it off for a bridge that restarts: what it announced stays for its lifetime |
 | `-interest-deliver-to` | none | an `address:port` named with every topic as where its delivery records should arrive: this bridge's `-beef-lane`, as the hop above reaches it. For a bridge behind a distributing relay (below). Needs `-interest-upstream`; a port `-beef-lane` does not listen on is reported at startup |
+| `-interest-key-file` | none | a file holding this bridge's interest key, owner-readable only (`chmod 600`): the private key as 64 hex characters. With it the bridge signs every interest message, for a tunnel that takes signed interest only. The bridge logs the public key at start; the customer registers that key for the tunnel in the portal. Empty sends unsigned interest, which a tunnel with no keys registered takes |
 
 What the edge answers, and what the bridge does with it:
 
@@ -92,6 +93,7 @@ What the edge answers, and what the bridge does with it:
 | not served | the consumer's tunnel does not deliver the topic's group; a relay that knows no path it announces to delivers it says `unserved` | `TOPIC NOT DELIVERED` |
 | address not honored | the topic is held, but the hop above ignores `-interest-deliver-to` and delivers as provisioned. An edge answers so, and so does a relay that does not distribute | `topic served by the edge`, and once `TOPIC INTEREST: the hop above does not honor -interest-deliver-to` |
 | bad address | a distributing relay refused the address `-interest-deliver-to` names: it is neither the address the bridge announces from nor inside the prefix the relay allows it to announce from. The topic is not held | `TOPIC NOT DELIVERED`, with the fix |
+| signature refused | the tunnel takes signed interest only, and this bridge sent none or signed with a key not registered for it. Nothing is held | `TOPIC INTEREST: the edge refused this bridge's signature`, with the fix |
 
 ### Behind a distributing relay
 
@@ -136,6 +138,8 @@ Metrics: `overlay_bridge_interest_topics{status}`,
 `overlay_bridge_interest_topics` for any status but `ok` and `pending` is a
 topic whose objects are not arriving. An address not honored counts as
 `ok`, and `bad_address` is exported only by a bridge that names an address.
+A rising `signature_refused` event is a key the edge does not take, and
+`sign_error` a key file that cannot sign: either way nothing is announced.
 
 ## Engine
 

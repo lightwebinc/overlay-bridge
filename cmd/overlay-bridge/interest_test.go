@@ -3,9 +3,12 @@ package main
 import (
 	"bytes"
 	"context"
+	"encoding/hex"
 	"log/slog"
 	"net"
 	"net/netip"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
@@ -14,6 +17,7 @@ import (
 	"github.com/prometheus/client_golang/prometheus"
 	dto "github.com/prometheus/client_model/go"
 
+	"github.com/lightwebinc/bcommon/interestsig"
 	"github.com/lightwebinc/shard-common/interest"
 	"github.com/lightwebinc/shard-common/objfmt"
 )
@@ -137,12 +141,13 @@ func TestAnnouncerOffByDefault(t *testing.T) {
 
 func TestAnnouncerRejectsBadFlags(t *testing.T) {
 	cases := map[string]config{
-		"-interest-upstream": {interestUpstream: "nonsense", interestBind: "[::]:0"},
-		"address and a port": {interestUpstream: "[::]:8729", interestBind: "[::]:0"},
-		"-interest-bind":     {interestUpstream: "[::1]:8729", interestBind: "nonsense"},
-		"-interest-lifetime": {interestUpstream: "[::1]:8729", interestBind: "[::]:0", interestLifetime: 1500 * time.Millisecond},
-		"at most":            {interestUpstream: "[::1]:8729", interestBind: "[::]:0", interestLifetime: maxLifetime + time.Second},
-		"sends IPv6 only":    {interestUpstream: "192.0.2.1:8729", interestBind: "[2001:db8::1]:0"},
+		"-interest-upstream":       {interestUpstream: "nonsense", interestBind: "[::]:0"},
+		"address and a port":       {interestUpstream: "[::]:8729", interestBind: "[::]:0"},
+		"-interest-bind":           {interestUpstream: "[::1]:8729", interestBind: "nonsense"},
+		"-interest-key-file needs": {interestKeyFile: "/nonexistent", interestBind: "[::]:0"},
+		"-interest-lifetime":       {interestUpstream: "[::1]:8729", interestBind: "[::]:0", interestLifetime: 1500 * time.Millisecond},
+		"at most":                  {interestUpstream: "[::1]:8729", interestBind: "[::]:0", interestLifetime: maxLifetime + time.Second},
+		"sends IPv6 only":          {interestUpstream: "192.0.2.1:8729", interestBind: "[2001:db8::1]:0"},
 		// A delivery address is named to the hop the bridge announces to, so
 		// without one it would be dropped in silence.
 		"needs -interest-upstream":               {interestBind: "[::]:0", interestDeliver: "[2001:db8::1]:9171"},
@@ -433,6 +438,16 @@ func TestEdgeWatch(t *testing.T) {
 			}
 		}
 	}
+	t.Run("signature refused", func(t *testing.T) {
+		refused := func(n uint64) interest.UpstreamInfo {
+			return interest.UpstreamInfo{Addr: a, Reachable: true, Stats: interest.UpstreamStats{Signature: n}}
+		}
+		run(t, []look{
+			{"first refusal", []interest.UpstreamInfo{refused(1)}, []string{"refused this bridge's signature"}},
+			{"no new refusal", []interest.UpstreamInfo{refused(1)}, nil},
+			{"refused again", []interest.UpstreamInfo{refused(2)}, []string{"refused this bridge's signature"}},
+		})
+	})
 	t.Run("standby and failover", func(t *testing.T) {
 		run(t, []look{
 			{"nothing heard yet", []interest.UpstreamInfo{waiting(a), waiting(b)}, nil},
@@ -631,5 +646,46 @@ func TestAnnouncerDeliverToWarnings(t *testing.T) {
 	}
 	if _, ok := gather(t, b)["overlay_bridge_interest_topics/bad_address"]; ok {
 		t.Error("bad_address is exported for a bridge that names no address")
+	}
+}
+
+// The interest key file: owner-only, 64 hex characters; the public key it
+// reports is the one its signatures verify under.
+func TestLoadInterestKey(t *testing.T) {
+	dir := t.TempDir()
+	write := func(name, body string, mode os.FileMode) string {
+		p := filepath.Join(dir, name)
+		if err := os.WriteFile(p, []byte(body), mode); err != nil {
+			t.Fatal(err)
+		}
+		return p
+	}
+	key := strings.Repeat("01", 32)
+	if _, _, err := loadInterestKey(write("open", key, 0o644)); err == nil || !strings.Contains(err.Error(), "readable by others") {
+		t.Fatalf("group-readable key: %v", err)
+	}
+	if _, _, err := loadInterestKey(write("short", "abcd", 0o600)); err == nil || !strings.Contains(err.Error(), "32-byte") {
+		t.Fatalf("short key: %v", err)
+	}
+	for _, bad := range []string{strings.Repeat("00", 32), strings.Repeat("ff", 32)} {
+		if _, _, err := loadInterestKey(write("range", bad, 0o600)); err == nil {
+			t.Fatalf("key %s.. outside [1, N-1] accepted", bad[:8])
+		}
+		_ = os.Remove(filepath.Join(dir, "range"))
+	}
+	if _, _, err := loadInterestKey(filepath.Join(dir, "missing")); err == nil {
+		t.Fatal("missing file accepted")
+	}
+	sign, pub, err := loadInterestKey(write("good", key+"\n", 0o600))
+	if err != nil {
+		t.Fatal(err)
+	}
+	sig, err := sign([]byte("announce"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := interestsig.Verify([]byte("announce"), sig)
+	if err != nil || hex.EncodeToString(got) != pub {
+		t.Fatalf("signature verifies under %q (%v), want %q", got, err, pub)
 	}
 }

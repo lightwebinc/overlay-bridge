@@ -381,7 +381,9 @@ func TestLaneAndReadsTogether(t *testing.T) {
 				n := i%len(hs) + 1
 				copy(root[:], hs[n-1][36:68])
 				// Held or not yet held: never a wrong root, never an error.
-				if _, err := hc.tracker.IsValidRootForHeight(ctx, &root, uint32(n)); err != nil {
+				// "Not yet" (ErrNotYet) is an answer, not a failure: a read may run
+				// ahead of the lane.
+				if _, err := hc.tracker.IsValidRootForHeight(ctx, &root, uint32(n)); err != nil && !errors.Is(err, headers.ErrNotYet) {
 					t.Errorf("a read beside the lane: %v", err)
 					return
 				}
