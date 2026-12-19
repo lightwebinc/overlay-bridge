@@ -180,7 +180,7 @@ func main() {
 	flag.IntVar(&c.headerWarmWorkers, "header-warm-workers", defaultHeaderWarmWorkers, "concurrent anchor reads during the warm-up")
 	flag.StringVar(&c.headerSource, "header-source", "", "keep the whole header chain, every header checked by this process, from these sources beside the lane: a comma list of kind=URL, kinds chaintracks and bulk. With it -header-anchor is not asked for anything")
 	flag.StringVar(&c.headerDir, "header-dir", "", "with -header-source: keep the chain in this directory, so it survives a restart; empty keeps it in memory")
-	flag.StringVar(&c.headerNetwork, "header-network", "", "required with -header-source: main, test, regtest, or the path of a private chain's profile")
+	flag.StringVar(&c.headerNetwork, "header-network", "", "required with -header-source: main, test, regtest, or the path of a private chain's profile; with -postage-home alone, the chain of its fund address and of -postage-import coinbase")
 	flag.DurationVar(&c.headerWarmTimeout, "header-warm-timeout", time.Minute, "ceiling on the warm-up; past it the bridge starts with what it has loaded, and the rest is fetched on first use")
 	flag.StringVar(&c.edgeIngress, "edge-ingress", "", "up-tunnel hosts, comma list in failover order (side A then side B)")
 	flag.IntVar(&c.edgeBeefPort, "edge-beef-port", 8725, "the open ingress port")
@@ -639,8 +639,18 @@ func (c config) validate() error {
 			return err
 		}
 	}
-	if c.headerSource == "" && (c.headerDir != "" || c.headerNetwork != "") {
-		return errors.New("-header-dir and -header-network need -header-source: without it the bridge keeps a tail from -header-anchor, in memory")
+	if c.headerSource == "" && c.headerDir != "" {
+		return errors.New("-header-dir needs -header-source: without it the bridge keeps a tail from -header-anchor, in memory")
+	}
+	if c.headerSource == "" && c.headerNetwork != "" {
+		// With postage, the network also names the chain of the postage
+		// home's fund address and of -postage-import coinbase.
+		if c.postageHome == "" {
+			return errors.New("-header-network needs -header-source or -postage-home: without a source the bridge keeps a tail from -header-anchor, in memory")
+		}
+		if _, err := headerProfile(c); err != nil {
+			return err
+		}
 	}
 	switch c.mode {
 	case "sink", "feed", "all":
