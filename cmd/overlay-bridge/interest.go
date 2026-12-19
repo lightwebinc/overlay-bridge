@@ -18,6 +18,7 @@ import (
 	"time"
 
 	ec "github.com/bsv-blockchain/go-sdk/primitives/ec"
+	"github.com/bsv-blockchain/go-sdk/transaction/chaintracker"
 	"github.com/lightwebinc/bcommon/interestsig"
 	"github.com/prometheus/client_golang/prometheus"
 
@@ -77,14 +78,20 @@ type announcer struct {
 	sendErrs   int       // failed sends not yet logged
 	sendErrAt  time.Time // when one was last logged
 	notHonored bool      // the hop above not honoring deliverTo has been logged
+
+	// postage buys the topics past the interest quota (-postage-home), or
+	// is nil.
+	postage *buyer
 }
 
 // maxLifetime is the longest lifetime the wire can ask for; the next value
 // up asks for the edge's default.
 const maxLifetime = time.Duration(interest.LifetimeDefault-1) * time.Second
 
-// newAnnouncer returns nil when -interest-upstream is not set.
-func newAnnouncer(c config, names []string, log *slog.Logger) (*announcer, error) {
+// newAnnouncer returns nil when -interest-upstream is not set. tracker is the
+// bridge's own header chain, which postage checks proofs against when
+// -postage-headers names no other source.
+func newAnnouncer(c config, names []string, tracker chaintracker.ChainTracker, log *slog.Logger) (*announcer, error) {
 	if strings.TrimSpace(c.interestUpstream) == "" {
 		if strings.TrimSpace(c.interestDeliver) != "" {
 			return nil, fmt.Errorf("-interest-deliver-to needs -interest-upstream: the address is named to the hop the bridge announces to")
@@ -92,7 +99,7 @@ func newAnnouncer(c config, names []string, log *slog.Logger) (*announcer, error
 		if c.interestKeyFile != "" {
 			return nil, fmt.Errorf("-interest-key-file needs -interest-upstream: the key signs what the bridge announces there")
 		}
-		return nil, nil
+		return nil, checkPostage(c, 0)
 	}
 	deliverTo, ext, err := deliveryExt(c.interestDeliver)
 	if err != nil {
@@ -133,6 +140,9 @@ func newAnnouncer(c config, names []string, log *slog.Logger) (*announcer, error
 	if c.interestLifetime > maxLifetime {
 		return nil, fmt.Errorf("-interest-lifetime %s: at most %s", c.interestLifetime, maxLifetime)
 	}
+	if err := checkPostage(c, len(ups)); err != nil {
+		return nil, err
+	}
 	// A lane on another port than the one named receives nothing that is
 	// sent to the name, unless something forwards it. That may be meant (a
 	// port mapped in front of the bridge), so it is said, not refused.
@@ -155,6 +165,15 @@ func newAnnouncer(c config, names []string, log *slog.Logger) (*announcer, error
 		if sign, keyPub, err = loadInterestKey(c.interestKeyFile); err != nil {
 			return nil, err
 		}
+	}
+	if c.postageHome != "" {
+		var err error
+		if a.postage, err = newBuyer(c, tracker, log); err != nil {
+			return nil, err
+		}
+		// The home's identity signs: the key a stamp's carrier names must
+		// be the key the edge sees sign.
+		sign, keyPub = interestsig.Signer(a.postage.priv), a.postage.sg.IdentityHex()
 	}
 	a.client = interest.NewClient(interest.ClientConfig{
 		SenderID:  interest.NewSenderID(c.interestLabel),
@@ -258,6 +277,9 @@ func (a *announcer) onStatus(id interest.TopicID, st interest.Status) {
 	prev := a.status[id]
 	a.status[id] = st
 	a.mu.Unlock()
+	if a.postage != nil {
+		a.postage.answered(id)
+	}
 	switch {
 	case st.Served():
 		if !prev.Served() {
@@ -266,7 +288,24 @@ func (a *announcer) onStatus(id interest.TopicID, st interest.Status) {
 		if st == interest.StatusAddressNotHonored && a.deliverTo.IsValid() {
 			a.logNotHonored(name)
 		}
+		if st == interest.StatusProofEnding && a.postage != nil {
+			a.log.Info("topic interest: the stamp holding a topic ends soon; buying the next", "topic", name)
+		}
 	case st == interest.StatusPending:
+	case st == interest.StatusProofRequired && a.postage != nil:
+		a.log.Info("topic interest: the topic is past the interest quota and the edge asks for a stamp; buying one", "topic", name)
+	case st == interest.StatusProofRequired:
+		a.log.Warn("TOPIC NOT DELIVERED: it is past the interest quota and the edge sells it for postage, which this bridge does not buy",
+			"topic", name,
+			"consequence", "the edge delivers nothing for this topic",
+			"fix", "set -postage-home to buy topics past the quota, or have the quota raised")
+	case st == interest.StatusProofUnknown:
+		a.log.Info("topic interest: the edge cannot judge the stamp yet, as before it holds the sheet; asked again", "topic", name)
+	case st == interest.StatusProofRefused:
+		a.log.Warn("TOPIC NOT DELIVERED: the edge refused the stamp this bridge bought the topic with",
+			"topic", name,
+			"consequence", "no stamp is bought for it again until the edge's answer changes",
+			"fix", "check the edge's terms (its floor and door) against the sheet's stamps")
 	case st == interest.StatusBadAddress && a.deliverTo.IsValid():
 		a.log.Warn("TOPIC NOT DELIVERED: the hop above refused the address -interest-deliver-to names",
 			"topic", name, "deliver_to", a.deliverTo.String(),
@@ -314,6 +353,9 @@ func (a *announcer) logNotHonored(topic string) {
 // and never stops the bridge.
 func (a *announcer) Serve(ctx context.Context) error {
 	go a.watch(ctx)
+	if a.postage != nil {
+		go a.postage.run(ctx, a)
+	}
 	wait := time.Second
 	for {
 		start := time.Now()
@@ -510,6 +552,9 @@ func (a *announcer) describe(ch chan<- *prometheus.Desc) {
 	ch <- descInterestTopics
 	ch <- descInterestUp
 	ch <- descInterestEvents
+	if a.postage != nil {
+		ch <- descInterestPostage
+	}
 }
 
 func (a *announcer) collect(ch chan<- prometheus.Metric) {
@@ -523,7 +568,7 @@ func (a *announcer) collect(ch chan<- prometheus.Metric) {
 	}
 	a.mu.Lock()
 	for _, st := range a.status {
-		if st == interest.StatusAddressNotHonored {
+		if st == interest.StatusAddressNotHonored || st == interest.StatusProofEnding {
 			st = interest.StatusOK
 		}
 		counts[st.String()]++
@@ -554,6 +599,9 @@ func (a *announcer) collect(ch chan<- prometheus.Metric) {
 		counter(ch, descInterestEvents, u.Stats.Mismatches, addr, "mismatch")
 		counter(ch, descInterestEvents, u.Stats.Signature, addr, "signature_refused")
 		counter(ch, descInterestEvents, u.Stats.SignErrors, addr, "sign_error")
+	}
+	if a.postage != nil {
+		a.postage.collect(ch)
 	}
 }
 

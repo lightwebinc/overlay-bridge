@@ -94,6 +94,80 @@ What the edge answers, and what the bridge does with it:
 | address not honored | the topic is held, but the hop above ignores `-interest-deliver-to` and delivers as provisioned. An edge answers so, and so does a relay that does not distribute | `topic served by the edge`, and once `TOPIC INTEREST: the hop above does not honor -interest-deliver-to` |
 | bad address | a distributing relay refused the address `-interest-deliver-to` names: it is neither the address the bridge announces from nor inside the prefix the relay allows it to announce from. The topic is not held | `TOPIC NOT DELIVERED`, with the fix |
 | signature refused | the tunnel takes signed interest only, and this bridge sent none or signed with a key not registered for it. Nothing is held | `TOPIC INTEREST: the edge refused this bridge's signature`, with the fix |
+| proof required | the topic is past the interest quota and the edge sells it for postage | with `-postage-home`, a line at Info and a stamp is bought; without, `TOPIC NOT DELIVERED`, with the fix |
+| proof ending | held; the stamp's period ends soon | `topic served by the edge`; with `-postage-home` the next stamp is bought |
+| proof unknown | the edge cannot judge the stamp yet, as before it holds the sheet | a line at Info; asked again |
+| proof refused | the edge refused the stamp | `TOPIC NOT DELIVERED`; no stamp is bought for the topic again until the answer changes |
+
+### Buying topics past the quota
+
+Optional. With `-postage-home` the bridge buys each topic past the
+account's interest quota at the edge's door with Internet Postage: one
+stamp a topic for the door's period. The edge must sell to the tunnel
+(signed interest, an edge with a door); its terms name the door, the
+stamp's least value and the period.
+
+| Flag | Default | Meaning |
+|---|---|---|
+| `-postage-home` | none | the bridge's postage wallet directory, created on first use (mode 0700) and locked while the bridge runs. Its identity key signs the interest, so it replaces `-interest-key-file`; register it for the tunnel as you would an interest key. The bridge logs it at start with the fund address the coin pool is paid at. Needs exactly one `-interest-upstream`. Empty turns postage off |
+| `-postage-settle` | none | where a new sheet of stamps is mined: `rpc:URL`, `arcade:URL` or `arc:URL`. Required with `-postage-home` |
+| `-postage-chain` | none | the chain view a sheet's fate is asked of, for example `asset:http://node:8090` or `woc:main`. Required with `-postage-home` |
+| `-postage-headers` | the bridge's own header chain | the header source proofs are checked against |
+| `-postage-sheet` | `32` | stamps a sheet holds, from 1 to 1023 |
+| `-postage-host-id` | the system's | this host's name for the home's lease: one that stays the same across restarts, for a container |
+
+A sheet is a funding transaction paid from the home's coin pool, its
+stamps made out to the door. The bridge waits for it to mine, hands it to
+the edge once, and buys each topic with a carrier on the next unused
+stamp. A topic held on a stamp is renewed when the edge says its period
+ends soon, once nine tenths of the period have passed, and at once after
+the edge restarts, which loses what it held. A topic the edge refuses for
+any other reason is not renewed. At most one stamp a minute is spent on a
+topic.
+
+A sheet the edge refuses is retired, and the next topic is bought from a
+new sheet; its unused stamps stay on the chain. A sheet the edge cannot
+take yet, and one it no longer holds (it answers that it cannot judge a
+stamp on it), is handed over again after a wait of 30 seconds, doubling to
+10 minutes, and the carriers on it are sent again: no stamp is bought
+while the edge cannot judge one. The home records every sheet before it is
+sent to be mined, so a bridge stopped while a sheet waits for its block
+settles it at the next start rather than paying for another.
+
+Each sheet's stamps are worth the door's floor when it was minted. When
+the floor the edge offers rises, the next topic is bought from a new sheet
+at the new floor; should it come back down, the earlier sheet is used
+again. The bridge reads the edge's terms when it starts a session with the
+edge (at start, and after the edge restarts).
+
+A timed renewal costs one stamp a period even for a topic that, since it
+was bought, fits the quota: the edge does not tell the bridge which of its
+topics the quota now covers.
+
+A home is used from one host at a time. The bridge locks it while it runs,
+and the home's `lease` file names the host that uses it (by
+`-postage-host-id` when it is set). `identity.json` must be readable by
+its owner only. Moving a home to
+another host means moving it, `lease` file and all, and removing that file
+once nothing on the old host uses the home.
+
+To credit the pool, pay the fund address the bridge logs at start from a
+wallet of your own, then run the bridge once with the home and one of:
+
+| Flag | Meaning |
+|---|---|
+| `-postage-import TXID` | import the mined payment with this txid, fetched from `-postage-chain` and checked against `-postage-headers` (both required) |
+| `-postage-import-beef FILE` | import the payment in this BEEF file (binary or hex), checked against `-postage-headers` (required). The payment must have mined |
+| `-postage-import coinbase` | mine 101 blocks to the fund address. Only on a regtest chain you run: needs `-header-network regtest`, `-postage-settle rpc:URL` and `-postage-chain asset:URL` |
+
+The run prints what it added and the pool's balance, and exits without
+starting the bridge:
+
+```sh
+overlay-bridge -postage-home /var/lib/overlay-bridge/postage \
+  -postage-chain woc:main -postage-headers woc:main \
+  -postage-import 0000000000000000000000000000000000000000000000000000000000000000
+```
 
 ### Behind a distributing relay
 
@@ -140,6 +214,9 @@ topic whose objects are not arriving. An address not honored counts as
 `ok`, and `bad_address` is exported only by a bridge that names an address.
 A rising `signature_refused` event is a key the edge does not take, and
 `sign_error` a key file that cannot sign: either way nothing is announced.
+With `-postage-home`, `overlay_bridge_interest_postage_total{event}` counts
+the stamps spent (`stamp`, a purchase or a renewal) and the sheets handed to
+the edge (`sheet`); a topic held on a stamp counts as `ok`.
 
 ## Engine
 

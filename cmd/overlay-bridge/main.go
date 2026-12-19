@@ -60,6 +60,16 @@ type config struct {
 	interestDeliver  string
 	interestKeyFile  string
 
+	postageHome    string
+	postageSettle  string
+	postageChain   string
+	postageHeaders string
+	postageSheet   int
+	postageHostID  string
+
+	postageImport     string
+	postageImportBEEF string
+
 	engine        string
 	shadowEngine  string
 	shadowWorkers int
@@ -135,6 +145,14 @@ func main() {
 	flag.BoolVar(&c.interestWithdraw, "interest-withdraw-on-exit", false, "withdraw the interest on exit, so the edge stops delivering announced topics at once; leave off for a bridge that restarts")
 	flag.StringVar(&c.interestKeyFile, "interest-key-file", "", "file holding this bridge's interest key (64 hex characters, the private key, mode 0600), with which it signs every interest message (BRC-223 wire version 1, signed mode); the customer registers its public key, which the bridge logs at start. Empty = unsigned (version 0)")
 	flag.StringVar(&c.interestDeliver, "interest-deliver-to", "", "address:port to name with every announced topic as where its delivery records should arrive: this bridge's -beef-lane, as the hop above reaches it. For a bridge behind a relay that distributes: it ends the consumer's lane and sends each topic's records to the address its hosts name. An edge does not honor it and delivers as provisioned; empty = name no address")
+	flag.StringVar(&c.postageHome, "postage-home", "", "directory of this bridge's postage wallet, created on first use: topics past the interest quota are bought at the edge's door with Internet Postage paid from its coin pool. Its identity key signs the interest (mutually exclusive with -interest-key-file) and is logged at start with the fund address. Needs exactly one -interest-upstream; empty = off")
+	flag.StringVar(&c.postageSettle, "postage-settle", "", "with -postage-home: where a new sheet of stamps is mined: rpc:URL, arcade:URL or arc:URL")
+	flag.StringVar(&c.postageChain, "postage-chain", "", "with -postage-home: the chain view a sheet's fate is asked of, for example asset:http://node:8090 or woc:main")
+	flag.StringVar(&c.postageHeaders, "postage-headers", "", "with -postage-home: the header source proofs are checked against; empty = this bridge's own header chain")
+	flag.IntVar(&c.postageSheet, "postage-sheet", defaultSheet, "with -postage-home: stamps a sheet holds, from 1 to 1023")
+	flag.StringVar(&c.postageHostID, "postage-host-id", "", "with -postage-home: this host's identity for the home's lease, in place of the system's: a name that stays the same across restarts, for a container. Empty = the machine identifier and host name")
+	flag.StringVar(&c.postageImport, "postage-import", "", "run once and exit: credit the -postage-home pool with the mined payment of this txid to its fund address, fetched from -postage-chain and checked against -postage-headers; or \"coinbase\" to mine 101 blocks to it (only a regtest chain you run: -header-network regtest, -postage-settle rpc:URL, -postage-chain asset:URL)")
+	flag.StringVar(&c.postageImportBEEF, "postage-import-beef", "", "run once and exit: credit the -postage-home pool with the payment in this BEEF file (binary or hex), checked against -postage-headers")
 	flag.StringVar(&c.engine, "engine", "", "BRC-22 submit base, root-mounted, no /api/v1 prefix")
 	flag.StringVar(&c.shadowEngine, "shadow-engine", "", "a second BRC-22 submit base fed every object the primary is fed, asynchronously, and compared per topic; empty = off")
 	flag.IntVar(&c.shadowWorkers, "shadow-workers", 2, "concurrent shadow submits")
@@ -192,6 +210,16 @@ func main() {
 	}
 
 	log := slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: slog.LevelInfo}))
+	if c.importing() {
+		ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+		err := runPostageImport(ctx, c, os.Stdout)
+		stop()
+		if err != nil {
+			log.Error("postage import", "err", err)
+			os.Exit(1)
+		}
+		return
+	}
 	if err := run(c, log); err != nil && !errors.Is(err, context.Canceled) {
 		log.Error("exiting", "err", err)
 		os.Exit(1)
@@ -244,7 +272,7 @@ func run(c config, log *slog.Logger) error {
 		names = follow.prime(ctx, c.topicsWait)
 	}
 	reconcileTopics(ctx, c, names, log)
-	ann, err := newAnnouncer(c, names, log)
+	ann, err := newAnnouncer(c, names, hc.tracker, log)
 	if err != nil {
 		return err
 	}

@@ -350,7 +350,7 @@ func TestAnnouncerFollowsTopicChanges(t *testing.T) {
 	}}
 	rcv, edge, _ := startEdge(t, pol)
 	a, err := newAnnouncer(config{interestUpstream: edge, interestBind: "[::1]:0", interestLabel: "follow-test"},
-		[]string{"tm_a"}, slog.Default())
+		[]string{"tm_a"}, nil, slog.Default())
 	if err != nil {
 		t.Fatal(err)
 	}

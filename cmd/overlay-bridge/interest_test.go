@@ -60,11 +60,24 @@ func (s *syncBuffer) String() string {
 // the test's cleanup ends it otherwise.
 func startEdge(t *testing.T, pol *edgePolicy) (rcv *interest.Receiver, addr string, stop func()) {
 	t.Helper()
-	conn, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv6loopback})
+	return startReceiver(t, interest.ReceiverConfig{Policy: pol})
+}
+
+// startReceiver is startEdge with the receiver's whole configuration.
+func startReceiver(t *testing.T, cfg interest.ReceiverConfig) (rcv *interest.Receiver, addr string, stop func()) {
+	t.Helper()
+	return startReceiverAt(t, cfg, &net.UDPAddr{IP: net.IPv6loopback})
+}
+
+// startReceiverAt is startReceiver on a given address, for an edge that
+// restarts where it was.
+func startReceiverAt(t *testing.T, cfg interest.ReceiverConfig, at *net.UDPAddr) (rcv *interest.Receiver, addr string, stop func()) {
+	t.Helper()
+	conn, err := net.ListenUDP("udp", at)
 	if err != nil {
 		t.Skipf("no IPv6 loopback: %v", err)
 	}
-	rcv = interest.NewReceiver(interest.ReceiverConfig{Policy: pol})
+	rcv = interest.NewReceiver(cfg)
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan struct{})
 	go func() {
@@ -124,7 +137,7 @@ func value(m *dto.Metric) float64 {
 }
 
 func TestAnnouncerOffByDefault(t *testing.T) {
-	a, err := newAnnouncer(config{interestBind: "[::]:0"}, []string{"tm_a"}, slog.Default())
+	a, err := newAnnouncer(config{interestBind: "[::]:0"}, []string{"tm_a"}, nil, slog.Default())
 	if err != nil || a != nil {
 		t.Fatalf("with no upstream the announcer must be off: %v %v", a, err)
 	}
@@ -159,7 +172,7 @@ func TestAnnouncerRejectsBadFlags(t *testing.T) {
 	}
 	for want, c := range cases {
 		c.interestLabel = "t"
-		if _, err := newAnnouncer(c, []string{"tm_a"}, slog.Default()); err == nil || !strings.Contains(err.Error(), want) {
+		if _, err := newAnnouncer(c, []string{"tm_a"}, nil, slog.Default()); err == nil || !strings.Contains(err.Error(), want) {
 			t.Errorf("%+v: error %v, want it to mention %q", c, err, want)
 		}
 	}
@@ -178,7 +191,7 @@ func TestAnnouncerReportsWhatIsNotDelivered(t *testing.T) {
 	log := slog.New(slog.NewTextHandler(&logs, &slog.HandlerOptions{Level: slog.LevelInfo}))
 	a, err := newAnnouncer(config{
 		interestUpstream: edge, interestBind: "[::1]:0", interestLabel: "bridge-test",
-	}, []string{"tm_elected", "tm_quota_1", "tm_quota_2"}, log)
+	}, []string{"tm_elected", "tm_quota_1", "tm_quota_2"}, nil, log)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -232,7 +245,7 @@ func TestAnnouncerReportsWhatIsNotDelivered(t *testing.T) {
 	_, edge2, _ := startEdge(t, pol2)
 	var logs2 syncBuffer
 	b, err := newAnnouncer(config{interestUpstream: edge2, interestBind: "[::1]:0", interestLabel: "bridge-test-2"},
-		[]string{"tm_unelected"}, slog.New(slog.NewTextHandler(&logs2, nil)))
+		[]string{"tm_unelected"}, nil, slog.New(slog.NewTextHandler(&logs2, nil)))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -287,7 +300,7 @@ func TestAnnouncerSurvivesItsSocket(t *testing.T) {
 	}
 	var logs syncBuffer
 	a, err := newAnnouncer(config{interestUpstream: "[2001:db8::2]:8729", interestBind: bind, interestLabel: "bridge-test-4"},
-		[]string{"tm_a"}, slog.New(slog.NewTextHandler(&logs, nil)))
+		[]string{"tm_a"}, nil, slog.New(slog.NewTextHandler(&logs, nil)))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -312,7 +325,7 @@ func TestAnnouncerSaysWhenTheEdgeStopsAnswering(t *testing.T) {
 	_, edge, stopEdge := startEdge(t, &edgePolicy{quota: -1})
 	var logs syncBuffer
 	a, err := newAnnouncer(config{interestUpstream: edge, interestBind: "[::1]:0", interestLabel: "bridge-test-3"},
-		[]string{"tm_a"}, slog.New(slog.NewTextHandler(&logs, nil)))
+		[]string{"tm_a"}, nil, slog.New(slog.NewTextHandler(&logs, nil)))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -340,7 +353,7 @@ func TestAnnouncerStandbyIsQuiet(t *testing.T) {
 	standby := silentAddr(t)
 	var logs syncBuffer
 	a, err := newAnnouncer(config{interestUpstream: primary + "," + standby, interestBind: "[::1]:0", interestLabel: "bridge-test-5"},
-		[]string{"tm_a"}, slog.New(slog.NewTextHandler(&logs, nil)))
+		[]string{"tm_a"}, nil, slog.New(slog.NewTextHandler(&logs, nil)))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -366,7 +379,7 @@ func TestAnnouncerEdgeMovedIsQuiet(t *testing.T) {
 	_, second, _ := startEdge(t, &edgePolicy{quota: -1})
 	var logs syncBuffer
 	a, err := newAnnouncer(config{interestUpstream: first + "," + second, interestBind: "[::1]:0", interestLabel: "bridge-test-6"},
-		[]string{"tm_a"}, slog.New(slog.NewTextHandler(&logs, nil)))
+		[]string{"tm_a"}, nil, slog.New(slog.NewTextHandler(&logs, nil)))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -540,7 +553,7 @@ func TestAnnouncerNamesItsLane(t *testing.T) {
 	a, err := newAnnouncer(config{
 		interestUpstream: edge, interestBind: "[::1]:0", interestLabel: "bridge-test-lane",
 		interestDeliver: lane.String(), beefLane: "[::]:9171",
-	}, []string{"tm_one", "tm_two"}, slog.New(slog.NewTextHandler(&logs, nil)))
+	}, []string{"tm_one", "tm_two"}, nil, slog.New(slog.NewTextHandler(&logs, nil)))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -608,7 +621,7 @@ func TestAnnouncerDeliverToWarnings(t *testing.T) {
 	a, err := newAnnouncer(config{
 		interestUpstream: "[::1]:8729", interestBind: "[::]:0", interestLabel: "t",
 		interestDeliver: "[2001:db8::1]:9181", beefLane: "[::]:9171",
-	}, []string{"tm_refused"}, slog.New(slog.NewTextHandler(&logs, nil)))
+	}, []string{"tm_refused"}, nil, slog.New(slog.NewTextHandler(&logs, nil)))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -622,7 +635,7 @@ func TestAnnouncerDeliverToWarnings(t *testing.T) {
 		if _, err := newAnnouncer(config{
 			interestUpstream: "[::1]:8729", interestBind: "[::]:0", interestLabel: "t",
 			interestDeliver: "[2001:db8::1]:9181", beefLane: lane,
-		}, []string{"tm_a"}, slog.New(slog.NewTextHandler(&l, nil))); err != nil {
+		}, []string{"tm_a"}, nil, slog.New(slog.NewTextHandler(&l, nil))); err != nil {
 			t.Fatal(err)
 		}
 		if got := strings.Contains(l.String(), "does not listen on"); got != want {
@@ -640,7 +653,7 @@ func TestAnnouncerDeliverToWarnings(t *testing.T) {
 
 	// No address named: no bad_address series, as before.
 	b, err := newAnnouncer(config{interestUpstream: "[::1]:8729", interestBind: "[::]:0", interestLabel: "t"},
-		[]string{"tm_a"}, slog.New(slog.NewTextHandler(&logs, nil)))
+		[]string{"tm_a"}, nil, slog.New(slog.NewTextHandler(&logs, nil)))
 	if err != nil {
 		t.Fatal(err)
 	}

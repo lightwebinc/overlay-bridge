@@ -5,9 +5,9 @@ go 1.27.2
 require (
 	github.com/bsv-blockchain/go-sdk v1.7.12
 	github.com/decred/dcrd/dcrec/secp256k1/v4 v4.4.1
-	github.com/lightwebinc/bcommon v0.57.0
+	github.com/lightwebinc/bcommon v0.58.0
 	github.com/lightwebinc/bheader v0.1.3
-	github.com/lightwebinc/shard-common v0.30.2
+	github.com/lightwebinc/shard-common v0.31.0
 	github.com/lightwebinc/teranode-bridge v0.13.6
 	github.com/prometheus/client_golang v1.25.0
 	github.com/prometheus/client_model v0.6.3
@@ -22,6 +22,8 @@ require (
 	github.com/pkg/errors v0.9.1 // indirect
 	github.com/prometheus/common v0.72.0 // indirect
 	github.com/prometheus/procfs v0.22.0 // indirect
+	github.com/stretchr/testify v1.12.1 // indirect
+	go.yaml.in/yaml/v3 v3.0.6 // indirect
 	golang.org/x/crypto v0.60.0 // indirect
 	google.golang.org/protobuf v1.36.12 // indirect
 )
