@@ -599,18 +599,75 @@ func TestPostageDoorForgetsSheets(t *testing.T) {
 }
 
 // The edge restarts, and its grants with it: every topic bought is renewed
-// at once, not when the timer says.
+// An edge that restarts loses its grants and keeps its record of stamps
+// used: it refuses the carrier it took before, and the bridge buys once.
 func TestPostageRenewsAfterRestart(t *testing.T) {
+	log := newSeen()
+	e := startPostageEdge(t, 0, func() postage.Seen { return log })
+	var logs syncBuffer
+	a, _, _ := startPostageBridge(t, e, []string{"tm_a"}, &logs, func(b *buyer) { b.settle = 100 * time.Millisecond })
+	stamps := func() float64 { return gather(t, a)["overlay_bridge_interest_postage_total/stamp"] }
+	eventually(t, "tm_a live", &logs, func() bool { return e.rcv.IsLive("consumer", tid("tm_a")) })
+	e.forget(t)
+	eventually(t, "the renewal", &logs, func() bool { return stamps() == 2 })
+	eventually(t, "tm_a live again", &logs, func() bool { return e.rcv.IsLive("consumer", tid("tm_a")) })
+	time.Sleep(time.Second)
+	if n := stamps(); n != 2 {
+		t.Errorf("%v stamps, want 2", n)
+	}
+}
+
+// A new session that serves a bought topic without a stamp (here on a grant
+// the door kept) costs no stamp, and the topic is marked free.
+func TestPostageNoStampWhenServedAfterRestart(t *testing.T) {
 	e := startPostageEdge(t, 0, newSeen)
 	var logs syncBuffer
 	a, _, _ := startPostageBridge(t, e, []string{"tm_a"}, &logs, func(b *buyer) { b.settle = 100 * time.Millisecond })
 	stamps := func() float64 { return gather(t, a)["overlay_bridge_interest_postage_total/stamp"] }
 	eventually(t, "tm_a live", &logs, func() bool { return e.rcv.IsLive("consumer", tid("tm_a")) })
 	e.restart(t)
-	eventually(t, "the renewal", &logs, func() bool { return stamps() == 2 })
-	time.Sleep(time.Second)
-	if n := stamps(); n != 2 {
-		t.Errorf("%v stamps, want 2", n)
+	eventually(t, "tm_a live again", &logs, func() bool { return e.rcv.IsLive("consumer", tid("tm_a")) })
+	time.Sleep(1500 * time.Millisecond)
+	if n := stamps(); n != 1 {
+		t.Errorf("%v stamps, want 1", n)
+	}
+	a.postage.mu.Lock()
+	p := a.postage.bought[tid("tm_a")]
+	free := p != nil && p.free
+	a.postage.mu.Unlock()
+	if !free {
+		t.Error("a topic served without a stamp is not marked free")
+	}
+}
+
+// After a restart, wanted buys for a topic the edge asks a stamp for and
+// marks free one the edge serves in a free slot, which no timed renewal
+// then buys for.
+func TestPostageWantedAfterRestart(t *testing.T) {
+	now := time.Now()
+	free, asked, ending := tid("tm_free"), tid("tm_asked"), tid("tm_ending")
+	b := &buyer{gap: time.Minute, bought: map[interest.TopicID]*purchase{}, sheetInfo: map[string]*sheetInfo{}}
+	for _, id := range []interest.TopicID{free, asked, ending} {
+		b.bought[id] = &purchase{at: now.Add(-2 * time.Minute), renewNow: true}
+	}
+	sts := map[interest.TopicID]interest.Status{
+		free: interest.StatusOK, asked: interest.StatusProofRequired, ending: interest.StatusProofEnding,
+	}
+	got := b.wanted(sts, now, 0, true)
+	if len(got) != 2 || !slices.Contains(got, asked) || !slices.Contains(got, ending) {
+		t.Fatalf("wanted %v, want the asked and the ending", got)
+	}
+	if p := b.bought[free]; p == nil || !p.free {
+		t.Fatal("the topic in a free slot is not marked free")
+	}
+	// Later, with a renewal period: the free topic is not renewed.
+	if got := b.wanted(map[interest.TopicID]interest.Status{free: interest.StatusOK}, now.Add(time.Hour), time.Minute, true); len(got) != 0 {
+		t.Fatalf("wanted %v for a topic in a free slot", got)
+	}
+	// An answer from the old session made it look free; the new session
+	// refuses the carrier: a stamp is bought.
+	if got := b.wanted(map[interest.TopicID]interest.Status{free: interest.StatusProofRefused}, now.Add(time.Hour), time.Minute, true); len(got) != 1 {
+		t.Fatalf("wanted %v after a refusal of a free topic", got)
 	}
 }
 
