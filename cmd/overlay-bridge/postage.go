@@ -183,6 +183,11 @@ type purchase struct {
 	inFlight bool   // sent, and the edge has not answered since
 	sheet    string // the sheet the stamp is on
 	renewNow bool   // the edge restarted since: renew while it is held
+	// free: the edge's new session served the topic without asking a stamp
+	// (a free slot of its quota, or a grant it kept), so no timed renewal
+	// is made for it; a stamp is bought when the edge asks for one or
+	// refuses the carrier.
+	free bool
 }
 
 // sheetInfo is a sheet of stamps as the edge knows it.
@@ -394,8 +399,10 @@ func (a *announcer) statuses() map[interest.TopicID]interest.Status {
 //     for renewal: bought more than renew ago, so a topic is renewed in
 //     time whether or not the edge says its period ends, or bought before
 //     the edge restarted, which took its grants with it, once the new
-//     session has settled; such a topic is bought again also when the edge
-//     refuses its carrier or asks a stamp for it.
+//     session has settled and the edge refuses its carrier or asks a stamp
+//     for it. A topic the new session serves without a stamp (a free slot
+//     of the quota, or a grant the edge kept) gets no timed renewal: a
+//     stamp is bought for it when the edge asks for one or refuses it.
 //
 // A topic whose stamp the edge cannot judge yet (ProofUnknown) is never
 // bought again: its sheet is handed over again instead (see unknown). renew
@@ -420,8 +427,16 @@ func (b *buyer) wanted(sts map[interest.TopicID]interest.Status, now time.Time, 
 			}
 		case now.Sub(p.at) < b.gap:
 			continue
-		case held && renew > 0 && now.Sub(p.at) >= renew:
-		case p.renewNow && settled && (held || st == interest.StatusProofRefused || st == interest.StatusProofRequired):
+		case p.renewNow && settled && held && st != interest.StatusProofEnding:
+			// The edge serves the topic in its new session without asking
+			// a stamp: in a free slot of its quota, or on a grant it kept.
+			p.renewNow, p.free = false, true
+			continue
+		case p.free && (st == interest.StatusProofRefused || st == interest.StatusProofRequired):
+			// An answer from the old session may have looked like that;
+			// the new one wants a stamp after all.
+		case held && !p.free && renew > 0 && now.Sub(p.at) >= renew:
+		case p.renewNow && settled && (st == interest.StatusProofEnding || st == interest.StatusProofRefused || st == interest.StatusProofRequired):
 			// After a restart the edge refuses a carrier it took before: its
 			// stamp is spent, and the grant went with the restart.
 		case !ask || (p.inFlight && now.Sub(p.at) < buyStale):
