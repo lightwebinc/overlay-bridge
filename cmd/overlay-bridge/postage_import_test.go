@@ -59,7 +59,7 @@ func (f fakeChain) Proof(context.Context, string) (*transaction.MerklePath, uint
 func TestPostageImport(t *testing.T) {
 	ctx := context.Background()
 	home := filepath.Join(t.TempDir(), "home")
-	e, _, unlock, _, err := openPostageHome(home)
+	e, _, unlock, _, err := openPostageHome(home, "")
 	if err != nil {
 		t.Fatal(err)
 	}

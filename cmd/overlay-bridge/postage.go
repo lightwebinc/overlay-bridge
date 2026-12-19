@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -11,6 +12,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -69,6 +71,10 @@ const (
 	// buyStale is how long a carrier sent without an answer from the edge
 	// holds off another purchase for its topic.
 	buyStale = 5 * time.Minute
+	// sheetRetryMin and sheetRetryMax bound the wait before a sheet the
+	// edge could not take, or no longer holds, is handed over again.
+	sheetRetryMin = 30 * time.Second
+	sheetRetryMax = 10 * time.Minute
 	// proofWait bounds the wait for a new sheet to mine. A sheet that has
 	// not mined by then is settled from its record by the next attempt.
 	proofWait = time.Hour
@@ -79,7 +85,7 @@ const (
 func (c config) postageFlags() []string {
 	var set []string
 	for _, f := range []struct{ name, v string }{
-		{"-postage-settle", c.postageSettle}, {"-postage-chain", c.postageChain}, {"-postage-headers", c.postageHeaders},
+		{"-postage-settle", c.postageSettle}, {"-postage-chain", c.postageChain}, {"-postage-headers", c.postageHeaders}, {"-postage-host-id", c.postageHostID},
 	} {
 		if strings.TrimSpace(f.v) != "" {
 			set = append(set, f.name)
@@ -138,25 +144,55 @@ type buyer struct {
 	gap   time.Duration
 	// now is the clock purchases are timed by.
 	now func() time.Time
+	// retryMin and retryMax bound the wait before a sheet is handed over
+	// again.
+	retryMin, retryMax time.Duration
 
-	mu     sync.Mutex
-	bought map[interest.TopicID]*purchase
-	stamps uint64 // stamps spent on topics
-	sheets uint64 // sheets handed to the edge
+	mu        sync.Mutex
+	bought    map[interest.TopicID]*purchase
+	sheetInfo map[string]*sheetInfo // the sheets stamps were used from, by txid
+	queue     []*sheetInfo          // sheets waiting to be handed over
+	handing   *sheetInfo            // the sheet handed over, until the edge answers
+	stamps    uint64                // stamps spent on topics
+	sheets    uint64                // sheets handed to the edge
 
 	// The rest belongs to the goroutine that runs step.
-	trees        map[string]*producer.Trees // by sheetKey
-	recovered    map[string]time.Time       // last recovery of each door's records
-	sheet        string                     // the sheet last handed over
-	refusedSheet string                     // a sheet the edge refused, said once
-	noSale       string                     // why the edge sells nothing, said once
-	failMsg      string                     // the last failure logged
-	failAt       time.Time
+	trees      map[string]*producer.Trees // by sheetKey
+	recovered  map[string]time.Time       // last recovery of each key's records
+	recoverOK  map[string]bool            // whether it settled them
+	tokens     uint64                     // the client's sessions with the edge
+	tokensSeen bool
+	sessionAt  time.Time // when the last new session was noticed
+	// settle is how long renewals wait after a new session, for the edge's
+	// terms, which the client asks again, to arrive: a renewal before them
+	// would be bought at the old floor.
+	settle  time.Duration
+	noSale  string // why the edge sells nothing, said once
+	failMsg string // the last failure logged
+	failAt  time.Time
 }
 
 type purchase struct {
 	at       time.Time
-	inFlight bool // sent, and the edge has not answered since
+	inFlight bool   // sent, and the edge has not answered since
+	sheet    string // the sheet the stamp is on
+	renewNow bool   // the edge restarted since: renew while it is held
+}
+
+// sheetInfo is a sheet of stamps as the edge knows it.
+type sheetInfo struct {
+	txid, key string
+	// forms are the sheet's encodings, Atomic BEEF V1 and V2; hash is the
+	// hash of the one last handed over, tries how many times it was.
+	forms   [][]byte
+	hash    [32]byte
+	tries   int
+	held    bool // the edge took it, at heldAt, in this session
+	heldAt  time.Time
+	retired bool // the edge refused it
+	queued  bool
+	retryAt time.Time // handed over no earlier than this
+	backoff time.Duration
 }
 
 // newBuyer opens, or on first use creates, the postage home. tracker is the
@@ -187,7 +223,7 @@ func newBuyer(c config, tracker chaintracker.ChainTracker, log *slog.Logger) (*b
 	if err != nil {
 		return nil, fmt.Errorf("-postage-settle %q: %w", c.postageSettle, err)
 	}
-	e, priv, unlock, created, err := openPostageHome(c.postageHome)
+	e, priv, unlock, created, err := openPostageHome(c.postageHome, c.postageHostID)
 	if err != nil {
 		return nil, err
 	}
@@ -201,8 +237,9 @@ func newBuyer(c config, tracker chaintracker.ChainTracker, log *slog.Logger) (*b
 	sg := e.Signer()
 	b := &buyer{
 		log: log, e: e, sg: sg, priv: priv, count: c.postageSheet, state: st, unlock: unlock,
-		every: time.Second, gap: buyGap, now: time.Now,
-		bought: map[interest.TopicID]*purchase{}, trees: map[string]*producer.Trees{}, recovered: map[string]time.Time{},
+		every: time.Second, gap: buyGap, now: time.Now, retryMin: sheetRetryMin, retryMax: sheetRetryMax, settle: 5 * time.Second,
+		bought: map[interest.TopicID]*purchase{}, sheetInfo: map[string]*sheetInfo{},
+		trees: map[string]*producer.Trees{}, recovered: map[string]time.Time{}, recoverOK: map[string]bool{},
 	}
 	copy(b.identity[:], priv.PubKey().Compressed())
 	kept := &producer.Kept{Load: func(txid string) (*transaction.Transaction, error) {
@@ -235,18 +272,21 @@ func newBuyer(c config, tracker chaintracker.ChainTracker, log *slog.Logger) (*b
 
 // openPostageHome locks the home, then opens its wallet, creating it when
 // the home holds none. It returns the identity's private key too: the
-// interest signer takes the key itself.
-func openPostageHome(dir string) (e *bwallet.Embedded, priv *ec.PrivateKey, unlock func(), created bool, err error) {
+// interest signer takes the key itself. hostID is the host's identity for
+// the home's lease (-postage-host-id), or empty for the system's.
+func openPostageHome(dir, hostID string) (e *bwallet.Embedded, priv *ec.PrivateKey, unlock func(), created bool, err error) {
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return nil, nil, nil, false, fmt.Errorf("-postage-home: %w", err)
 	}
-	unlock, err = homelock.Lock(context.Background(), dir, homelock.Options{})
+	release, err := homelock.Lock(context.Background(), dir, homelock.Options{HostID: hostID})
 	if err != nil {
 		return nil, nil, nil, false, fmt.Errorf("-postage-home: %w", err)
 	}
+	// The returns below name no unlock on an error, so the lock is
+	// released through its own name.
 	defer func() {
 		if err != nil {
-			unlock()
+			release()
 		}
 	}()
 	idPath := filepath.Join(dir, "identity.json")
@@ -257,6 +297,16 @@ func openPostageHome(dir string) (e *bwallet.Embedded, priv *ec.PrivateKey, unlo
 		created = true
 	} else if e, err = bwallet.Open(dir, postageProfile); err != nil {
 		return nil, nil, nil, false, fmt.Errorf("-postage-home: %w", err)
+	}
+	// The key signs and spends: readable by its owner only, like
+	// -interest-key-file.
+	fi, err := os.Stat(idPath)
+	if err != nil {
+		return nil, nil, nil, false, fmt.Errorf("-postage-home: %w", err)
+	}
+	if fi.Mode().Perm()&0o077 != 0 {
+		err = fmt.Errorf("-postage-home: %s is readable by others (mode %v); chmod 600 it", idPath, fi.Mode().Perm())
+		return nil, nil, nil, false, err
 	}
 	raw, err := os.ReadFile(idPath) //nolint:gosec // the operator's home
 	if err != nil {
@@ -275,7 +325,7 @@ func openPostageHome(dir string) (e *bwallet.Embedded, priv *ec.PrivateKey, unlo
 		err = errors.New("-postage-home: identity.json changed while it was opened")
 		return nil, nil, nil, false, err
 	}
-	return e, priv, unlock, created, nil
+	return e, priv, release, created, nil
 }
 
 // postageMainnet reports whether the fund address is a mainnet one: unless
@@ -318,23 +368,45 @@ func (b *buyer) run(ctx context.Context, a *announcer) {
 	}
 }
 
-// wanted returns the topics to buy a stamp for now: each the edge asks a
-// stamp for, or says its stamp's period ends soon, with no carrier in flight
-// and none bought within the gap; and each bought more than renew ago, so a
-// topic is renewed in time whether or not the edge says its period ends.
-// renew is zero when the edge's terms are not known.
-func (b *buyer) wanted(a *announcer, now time.Time, renew time.Duration) []interest.TopicID {
-	asked := map[interest.TopicID]bool{}
+// statuses is the edge's last answer for each announced topic.
+func (a *announcer) statuses() map[interest.TopicID]interest.Status {
 	a.mu.Lock()
+	defer a.mu.Unlock()
+	out := make(map[interest.TopicID]interest.Status, len(a.status))
 	for id, st := range a.status {
-		asked[id] = st == interest.StatusProofRequired || st == interest.StatusProofEnding
+		out[id] = st
 	}
-	a.mu.Unlock()
+	return out
+}
+
+// wanted returns the topics to buy a stamp for now:
+//   - one the edge asks a stamp for, or says its stamp's period ends soon,
+//     with no carrier in flight and none bought within the gap;
+//   - one whose carrier is on a sheet the edge refused, which no answer
+//     will ever change;
+//   - one bought and held (its answer ok, or its period ending) that is due
+//     for renewal: bought more than renew ago, so a topic is renewed in
+//     time whether or not the edge says its period ends, or bought before
+//     the edge restarted, which took its grants with it, once the new
+//     session has settled; such a topic is bought again also when the edge
+//     refuses its carrier or asks a stamp for it.
+//
+// A topic whose stamp the edge cannot judge yet (ProofUnknown) is never
+// bought again: its sheet is handed over again instead (see unknown). renew
+// is zero when the edge's terms are not known.
+func (b *buyer) wanted(sts map[interest.TopicID]interest.Status, now time.Time, renew time.Duration, settled bool) []interest.TopicID {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	var out []interest.TopicID
-	for id, ask := range asked {
+	for id, st := range sts {
+		ask := st == interest.StatusProofRequired || st == interest.StatusProofEnding
+		held := st == interest.StatusOK || st == interest.StatusAddressNotHonored || st == interest.StatusProofEnding
 		p := b.bought[id]
+		if p != nil && st == interest.StatusProofUnknown {
+			if s := b.sheetInfo[p.sheet]; s != nil && s.retired {
+				ask = true
+			}
+		}
 		switch {
 		case p == nil:
 			if !ask {
@@ -342,7 +414,10 @@ func (b *buyer) wanted(a *announcer, now time.Time, renew time.Duration) []inter
 			}
 		case now.Sub(p.at) < b.gap:
 			continue
-		case renew > 0 && now.Sub(p.at) >= renew:
+		case held && renew > 0 && now.Sub(p.at) >= renew:
+		case p.renewNow && settled && (held || st == interest.StatusProofRefused || st == interest.StatusProofRequired):
+			// After a restart the edge refuses a carrier it took before: its
+			// stamp is spent, and the grant went with the restart.
 		case !ask || (p.inFlight && now.Sub(p.at) < buyStale):
 			continue
 		}
@@ -352,18 +427,27 @@ func (b *buyer) wanted(a *announcer, now time.Time, renew time.Duration) []inter
 	return out
 }
 
-// step looks at the edge's answers once and buys what they ask for.
+// step looks at the edge's answers once: it moves the sheets being handed
+// over along, and buys what the answers ask for.
 func (b *buyer) step(ctx context.Context, a *announcer) {
 	ups := a.client.Upstreams()
 	if len(ups) != 1 || !ups[0].Reachable {
 		return
 	}
-	terms, why := parseTerms(ups[0].Terms)
+	up := ups[0]
+	now := time.Now()
+	b.session(up)
+	sts := a.statuses()
+	b.unknown(sts, now)
+	b.handOver(a, now)
+	b.recoverAll(ctx)
+
+	terms, why := parseTerms(up.Terms)
 	var renew time.Duration
 	if why == "" {
 		renew = time.Duration(terms.Period) * time.Second * 9 / 10
 	}
-	want := b.wanted(a, b.now(), renew)
+	want := b.wanted(sts, b.now(), renew, now.Sub(b.sessionAt) >= b.settle)
 	if len(want) == 0 {
 		return
 	}
@@ -377,19 +461,169 @@ func (b *buyer) step(ctx context.Context, a *announcer) {
 		return
 	}
 	b.noSale = ""
-	trees, params, kid, err := b.treesFor(terms)
+	key := sheetKey(terms)
+	trees, params, kid, err := b.treesFor(terms.Door, stampSats(terms))
 	if err != nil {
 		b.fail("the edge's door key", err)
 		return
 	}
-	if !b.recover(ctx, sheetKey(terms), trees) {
+	if !b.recover(ctx, key, trees) {
 		return
 	}
 	for _, id := range want {
-		if ctx.Err() != nil || !b.buy(ctx, a, ups[0], trees, terms, params, kid, id) {
+		if ctx.Err() != nil || !b.buy(ctx, a, up, trees, terms, params, kid, id) {
 			return
 		}
 	}
+}
+
+// session notices a new session with the edge: the client met a new token,
+// so the edge restarted (or this bridge's address changed). The edge holds
+// its grants and sheets in memory, so every topic bought is renewed at once
+// and every sheet is taken as one the edge no longer holds.
+func (b *buyer) session(up interest.UpstreamInfo) {
+	n := up.Stats.Tokens
+	restarted := b.tokensSeen && n > b.tokens
+	b.tokens, b.tokensSeen = n, true
+	if !restarted {
+		return
+	}
+	b.sessionAt = time.Now()
+	b.mu.Lock()
+	for _, p := range b.bought {
+		p.renewNow = true
+	}
+	for _, s := range b.sheetInfo {
+		s.held = false
+	}
+	b.mu.Unlock()
+	b.log.Info("postage: the edge started a new session; the topics bought are renewed")
+}
+
+// unknown hands over again the sheet of each topic whose stamp the edge
+// cannot judge (ProofUnknown): the edge does not hold that sheet any more,
+// as after it restarted or let the sheet go. The same carrier is asked
+// again once the sheet is held, and no new stamp is bought for it.
+func (b *buyer) unknown(sts map[interest.TopicID]interest.Status, now time.Time) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	for id, st := range sts {
+		p := b.bought[id]
+		if p == nil || p.sheet == "" {
+			continue
+		}
+		s := b.sheetInfo[p.sheet]
+		if s == nil || s.retired {
+			continue
+		}
+		switch st {
+		case interest.StatusOK, interest.StatusAddressNotHonored, interest.StatusProofEnding:
+			// Its sheet is held: a later trouble starts from the shortest
+			// wait again.
+			s.backoff = 0
+		case interest.StatusProofUnknown:
+			if s.queued || b.handing == s {
+				continue
+			}
+			// A sheet the edge just took is given the time to answer the
+			// carrier, which the poke after it asks again.
+			if s.held && now.Sub(s.heldAt) < b.retryMin {
+				continue
+			}
+			s.held = false
+			b.queueSheet(s, now)
+		}
+	}
+}
+
+// queueSheet puts a sheet in line to be handed over, after a wait that
+// doubles each time, from retryMin to retryMax. Called with b.mu held.
+func (b *buyer) queueSheet(s *sheetInfo, now time.Time) {
+	s.retryAt = now.Add(s.backoff)
+	s.backoff = min(max(2*s.backoff, b.retryMin), b.retryMax)
+	s.queued = true
+	b.queue = append(b.queue, s)
+}
+
+// handOver moves the sheets being handed over along. The client holds one
+// proof object at a time, so the sheets go one after another. A sheet the
+// edge keeps lets the carriers waiting on it be asked again at once. A sheet
+// the edge cannot judge yet is handed over again after a wait. A sheet it
+// refuses is retired: its stamps are not used, and the next topic is bought
+// from a new sheet.
+func (b *buyer) handOver(a *announcer, now time.Time) {
+	ups := a.client.Upstreams() // as of now: a sheet may have just been handed over
+	if len(ups) != 1 {
+		return
+	}
+	up := ups[0]
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if h := b.handing; h != nil {
+		o := up.Object
+		if o == nil || o.Hash != h.hash {
+			// The client no longer holds it, which it never does by itself:
+			// hand it over again.
+			b.handing = nil
+			b.queueSheet(h, now)
+		} else if o.Done {
+			b.handing = nil
+			switch o.Status {
+			case interest.StatusOK:
+				h.held, h.heldAt = true, now
+				// The carriers on it that the edge could not judge are asked
+				// again now rather than at the next refresh.
+				a.client.Poke(up.Addr, now)
+			case interest.StatusProofUnknown:
+				b.queueSheet(h, now)
+				b.log.Info("postage: the edge cannot take the sheet of stamps yet; it is handed over again",
+					"sheet", h.txid, "in", h.retryAt.Sub(now).Round(time.Second))
+			default:
+				b.retire(h, o.Status)
+			}
+		}
+	}
+	if b.handing != nil {
+		return
+	}
+	for i, s := range b.queue {
+		if now.Before(s.retryAt) {
+			continue
+		}
+		b.queue = slices.Delete(b.queue, i, i+1)
+		s.queued = false
+		if s.retired {
+			return
+		}
+		// The edge answers an object handed over again just after itself
+		// from its record of the last one, without asking its door, so a
+		// sheet it could not take yet would get the same answer however
+		// often it is retried. Each hand-over takes the other encoding of
+		// the same sheet: other bytes, the same transaction and proof.
+		form := s.forms[s.tries%len(s.forms)]
+		s.tries++
+		if err := a.client.HandOver(interest.ObjectSheet, form); err != nil {
+			b.log.Warn("POSTAGE: cannot hand the sheet of stamps over", "sheet", s.txid, "err", err)
+			return
+		}
+		s.hash = sha256.Sum256(form)
+		b.handing = s
+		b.sheets++
+		b.log.Info("postage: sheet of stamps handed to the edge", "sheet", s.txid, "bytes", len(form))
+		return
+	}
+}
+
+// retire stops using a sheet the edge refused. Its unused stamps are left
+// as they are on the chain, swept with the rest; the record says it has none
+// left, so the next stamp comes from a new sheet. Called with b.mu held.
+func (b *buyer) retire(s *sheetInfo, st interest.Status) {
+	s.retired = true
+	if err := b.state.retire(s.key, s.txid); err != nil {
+		b.log.Warn("POSTAGE: cannot record a refused sheet", "sheet", s.txid, "err", err)
+	}
+	b.log.Warn("POSTAGE: the edge refused this bridge's sheet of stamps; a new sheet is bought", "sheet", s.txid, "answer", st.String(),
+		"consequence", "the topics bought from it are bought again from the new sheet")
 }
 
 // parseTerms reads the edge's terms, or says why it sells nothing.
@@ -411,24 +645,39 @@ func parseTerms(raw []byte) (door.Terms, string) {
 // one door and has one value, so a door whose floor rises is sold stamps
 // from a new sheet at the new floor, never ones it would refuse. Should the
 // floor come back down, the sheets at the earlier floor are used again.
-func sheetKey(t door.Terms) string {
-	return fmt.Sprintf("%x@%d", t.Door[:], stampSats(t))
+func sheetKey(t door.Terms) string { return makeSheetKey(t.Door, stampSats(t)) }
+
+func makeSheetKey(doorKey [33]byte, sats uint64) string {
+	return fmt.Sprintf("%x@%d", doorKey[:], sats)
+}
+
+// parseSheetKey reads a sheetKey back.
+func parseSheetKey(key string) (doorKey [33]byte, sats uint64, err error) {
+	d, n, ok := strings.Cut(key, "@")
+	raw, herr := hex.DecodeString(d)
+	if !ok || herr != nil || len(raw) != 33 {
+		return doorKey, 0, fmt.Errorf("postage state: %q is not a door and a value", key)
+	}
+	if sats, err = strconv.ParseUint(n, 10, 64); err != nil {
+		return doorKey, 0, fmt.Errorf("postage state: %q is not a door and a value", key)
+	}
+	copy(doorKey[:], raw)
+	return doorKey, sats, nil
 }
 
 // stampSats is the value of each stamp for a door's terms.
 func stampSats(t door.Terms) uint64 { return max(t.Floor, 1) }
 
-// treesFor is the funding tree lifecycle for the door the terms name, at
-// its floor (sheetKey).
-func (b *buyer) treesFor(t door.Terms) (*producer.Trees, carrier.Params, [16]byte, error) {
-	doorPub, err := ec.PublicKeyFromBytes(t.Door[:])
+// treesFor is the funding tree lifecycle for a door's sheets of stamps of
+// one value (sheetKey).
+func (b *buyer) treesFor(doorKey [33]byte, sats uint64) (*producer.Trees, carrier.Params, [16]byte, error) {
+	doorPub, err := ec.PublicKeyFromBytes(doorKey[:])
 	if err != nil {
 		return nil, carrier.Params{}, [16]byte{}, err
 	}
-	kid := sheetKeyID(b.identity, t.Door)
+	kid := sheetKeyID(b.identity, doorKey)
 	params := postage.InterestParams(kid, doorPub)
-	sats := stampSats(t)
-	key := sheetKey(t)
+	key := makeSheetKey(doorKey, sats)
 	if tr := b.trees[key]; tr != nil {
 		return tr, params, kid, nil
 	}
@@ -462,17 +711,37 @@ func (b *buyer) treesFor(t door.Terms) (*producer.Trees, carrier.Params, [16]byt
 	return tr, params, kid, nil
 }
 
+// recoverAll settles the records of every door and stamp value, not only
+// those the edge's terms name now.
+func (b *buyer) recoverAll(ctx context.Context) {
+	for _, key := range b.state.pendingKeys() {
+		doorKey, sats, err := parseSheetKey(key)
+		if err != nil {
+			b.fail("the postage state", err)
+			continue
+		}
+		tr, _, _, err := b.treesFor(doorKey, sats)
+		if err != nil {
+			b.fail("the postage state", err)
+			continue
+		}
+		b.recover(ctx, key, tr)
+	}
+}
+
 // recover settles the sheets an earlier attempt signed and did not record
 // as mined, at most once a minute. It reports whether buying may go on: a
-// sheet whose fate the chain view cannot tell yet holds off a new one, which
-// would spend coin on a second sheet while the first may still mine.
+// sheet whose fate the chain view could not tell at the last attempt holds
+// off a new one, which would spend coin on a second sheet while the first
+// may still mine. A sheet found mined and held for a switch holds off
+// nothing.
 func (b *buyer) recover(ctx context.Context, key string, tr *producer.Trees) bool {
 	pend := b.state.pending(key)
 	if len(pend) == 0 {
 		return true
 	}
 	if at, ok := b.recovered[key]; ok && time.Since(at) < time.Minute {
-		return false
+		return b.recoverOK[key]
 	}
 	b.recovered[key] = time.Now()
 	settled := true
@@ -500,7 +769,37 @@ func (b *buyer) recover(ctx context.Context, key string, tr *producer.Trees) boo
 			b.log.Info("postage: a sheet signed earlier did not reach the chain; its coin is back in the pool", "sheet", p.Tree.Txid)
 		}
 	}
+	b.recoverOK[key] = settled
 	return settled
+}
+
+// sheetForms are a mined sheet's encodings as Atomic BEEF: the one go-sdk
+// writes (BEEF V2, BRC-96), and BEEF V1 (BRC-62) when it can be written.
+func sheetForms(tx *transaction.Transaction) ([][]byte, error) {
+	first, err := tx.AtomicBEEF(false)
+	if err != nil {
+		return nil, err
+	}
+	forms := [][]byte{first}
+	for _, v := range []uint32{transaction.BEEF_V1, transaction.BEEF_V2} {
+		bf, err := transaction.NewBeefFromTransaction(tx)
+		if err != nil {
+			continue
+		}
+		bf.Version = v
+		if other, err := bf.AtomicBytes(tx.TxID()); err == nil && !bytes.Equal(other, first) {
+			return append(forms, other), nil
+		}
+	}
+	return forms, nil
+}
+
+// stillWanted reports whether a topic is announced and still to be bought.
+func (b *buyer) stillWanted(a *announcer, id interest.TopicID) (string, bool) {
+	a.mu.Lock()
+	name, ok := a.names[id]
+	a.mu.Unlock()
+	return name, ok
 }
 
 // buy buys one topic. It reports whether the next may be tried now.
@@ -522,36 +821,41 @@ func (b *buyer) buy(ctx context.Context, a *announcer, up interest.UpstreamInfo,
 		return false
 	}
 	txid := tx.TxID().String()
-	beef, err := tx.AtomicBEEF(false)
-	if err != nil {
-		b.fail("the sheet "+txid, err)
-		return false
-	}
-	if o := up.Object; o != nil && o.Hash == sha256.Sum256(beef) && o.Done && o.Status != interest.StatusOK {
-		if b.refusedSheet != txid {
-			b.refusedSheet = txid
-			b.log.Warn("POSTAGE: the edge refused this bridge's sheet of stamps", "sheet", txid, "answer", o.Status.String(),
-				"consequence", "no topic is bought from it")
+	b.mu.Lock()
+	s := b.sheetInfo[txid]
+	b.mu.Unlock()
+	if s == nil {
+		forms, err := sheetForms(tx)
+		if err != nil {
+			b.fail("the sheet "+txid, err)
+			return false
 		}
-		return false
+		s = &sheetInfo{txid: txid, key: sheetKey(t), forms: forms}
+		b.mu.Lock()
+		b.sheetInfo[txid] = s
+		b.mu.Unlock()
+	}
+	if s.retired {
+		return false // Spend answers it no more once the state is saved
+	}
+	// A topic withdrawn while the sheet was bought costs no stamp.
+	name, ok := b.stillWanted(a, id)
+	if !ok {
+		return true
 	}
 	// The stamp is claimed before anything leaves: a stamp used twice is
 	// refused at the door, and a stamp skipped costs only its face value.
-	if err := b.state.advance(sheetKey(t), txid, vout+1); err != nil {
+	if err := b.state.advance(s.key, txid, vout+1); err != nil {
 		b.fail("the postage state", err)
 		return false
 	}
-	if txid != b.sheet {
-		if err := a.client.HandOver(interest.ObjectSheet, beef); err != nil {
-			b.fail("handing the sheet over", err)
-			return false
-		}
-		b.sheet = txid
-		b.mu.Lock()
-		b.sheets++
-		b.mu.Unlock()
-		b.log.Info("postage: sheet of stamps handed to the edge", "sheet", txid, "bytes", len(beef))
+	b.mu.Lock()
+	if !s.held && !s.queued && b.handing != s {
+		b.queueSheet(s, time.Now())
+		s.retryAt = time.Time{}
 	}
+	b.mu.Unlock()
+	b.handOver(a, time.Now())
 	in := postage.Interest{Topic: id, Identity: b.identity, Door: t.Door, SheetKeyID: kid}
 	c, err := carrier.Mint(ctx, b.sg, b.sg.Originator, params, in.Bytes(), tx, vout)
 	if err != nil {
@@ -560,15 +864,9 @@ func (b *buyer) buy(ctx context.Context, a *announcer, up interest.UpstreamInfo,
 	}
 	ext := interest.AppendProof(bytes.Clone(a.ext), door.ProofCarrier, c.Bytes())
 	b.mu.Lock()
-	b.bought[id] = &purchase{at: b.now(), inFlight: true}
+	b.bought[id] = &purchase{at: b.now(), inFlight: true, sheet: txid}
 	b.stamps++
 	b.mu.Unlock()
-	a.mu.Lock()
-	name, ok := a.names[id]
-	a.mu.Unlock()
-	if !ok {
-		return true // withdrawn meanwhile; the stamp is spent all the same
-	}
 	a.client.Set(id, ext)
 	b.log.Info("postage: topic bought with a stamp", "topic", name, "sheet", txid, "stamp", vout, "sats", stampSats(t))
 	return true
@@ -692,6 +990,37 @@ func (s *postageState) tree(txid string) *funding.Tree {
 		}
 	}
 	return nil
+}
+
+// pendingKeys are the keys with sheets signed and not recorded as mined.
+func (s *postageState) pendingKeys() []string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	var keys []string
+	for k, r := range s.Doors {
+		if len(r.Pending) > 0 {
+			keys = append(keys, k)
+		}
+	}
+	slices.Sort(keys)
+	return keys
+}
+
+// retire records that no stamp of a sheet is to be used.
+func (s *postageState) retire(d, txid string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	r := s.door(d)
+	if r.Current != nil && r.Current.Txid == txid {
+		r.Current.Next = r.Current.Count
+		r.Trees = producer.Index(r.Trees, r.Current)
+	}
+	for i := range r.Trees {
+		if r.Trees[i].Txid == txid {
+			r.Trees[i].Next = r.Trees[i].Count
+		}
+	}
+	return s.save()
 }
 
 func (s *postageState) pending(d string) []pendingTree {

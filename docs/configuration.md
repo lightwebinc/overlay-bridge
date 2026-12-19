@@ -114,13 +114,23 @@ stamp's least value and the period.
 | `-postage-chain` | none | the chain view a sheet's fate is asked of, for example `asset:http://node:8090` or `woc:main`. Required with `-postage-home` |
 | `-postage-headers` | the bridge's own header chain | the header source proofs are checked against |
 | `-postage-sheet` | `32` | stamps a sheet holds, from 1 to 1023 |
+| `-postage-host-id` | the system's | this host's name for the home's lease: one that stays the same across restarts, for a container |
 
 A sheet is a funding transaction paid from the home's coin pool, its
 stamps made out to the door. The bridge waits for it to mine, hands it to
 the edge once, and buys each topic with a carrier on the next unused
-stamp. A topic is renewed when the edge says its period ends soon, and in
-any case once nine tenths of the period have passed. At most one stamp a
-minute is spent on a topic. The home records every sheet before it is
+stamp. A topic held on a stamp is renewed when the edge says its period
+ends soon, once nine tenths of the period have passed, and at once after
+the edge restarts, which loses what it held. A topic the edge refuses for
+any other reason is not renewed. At most one stamp a minute is spent on a
+topic.
+
+A sheet the edge refuses is retired, and the next topic is bought from a
+new sheet; its unused stamps stay on the chain. A sheet the edge cannot
+take yet, and one it no longer holds (it answers that it cannot judge a
+stamp on it), is handed over again after a wait of 30 seconds, doubling to
+10 minutes, and the carriers on it are sent again: no stamp is bought
+while the edge cannot judge one. The home records every sheet before it is
 sent to be mined, so a bridge stopped while a sheet waits for its block
 settles it at the next start rather than paying for another.
 
@@ -135,7 +145,9 @@ was bought, fits the quota: the edge does not tell the bridge which of its
 topics the quota now covers.
 
 A home is used from one host at a time. The bridge locks it while it runs,
-and the home's `lease` file names the host that uses it. Moving a home to
+and the home's `lease` file names the host that uses it (by
+`-postage-host-id` when it is set). `identity.json` must be readable by
+its owner only. Moving a home to
 another host means moving it, `lease` file and all, and removing that file
 once nothing on the old host uses the home.
 

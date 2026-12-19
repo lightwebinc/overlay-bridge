@@ -96,7 +96,7 @@ func runPostageImport(ctx context.Context, c config, out io.Writer) error {
 
 // postageImport credits the home's pool with one payment, or with coinbase.
 func postageImport(ctx context.Context, c config, tracker chaintracker.ChainTracker, src importSource, out io.Writer) error {
-	e, _, unlock, created, err := openPostageHome(c.postageHome)
+	e, _, unlock, created, err := openPostageHome(c.postageHome, c.postageHostID)
 	if err != nil {
 		return err
 	}
