@@ -2,16 +2,21 @@ package main
 
 import (
 	"context"
+	"encoding/hex"
 	"fmt"
+	"io"
 	"log/slog"
 	"net"
 	"net/netip"
+	"os"
 	"sort"
 	"strconv"
 	"strings"
 	"sync"
 	"time"
 
+	ec "github.com/bsv-blockchain/go-sdk/primitives/ec"
+	"github.com/lightwebinc/bcommon/interestsig"
 	"github.com/prometheus/client_golang/prometheus"
 
 	"github.com/lightwebinc/shard-common/interest"
@@ -138,11 +143,20 @@ func newAnnouncer(c config, names []string, log *slog.Logger) (*announcer, error
 		names:  make(map[interest.TopicID]string, len(names)),
 		status: make(map[interest.TopicID]interest.Status, len(names)),
 	}
+	var sign func([]byte) ([]byte, error)
+	keyPub := ""
+	if c.interestKeyFile != "" {
+		var err error
+		if sign, keyPub, err = loadInterestKey(c.interestKeyFile); err != nil {
+			return nil, err
+		}
+	}
 	a.client = interest.NewClient(interest.ClientConfig{
 		SenderID:  interest.NewSenderID(c.interestLabel),
 		Upstreams: ups,
 		Lifetime:  uint32(c.interestLifetime / time.Second),
 		OnStatus:  a.onStatus,
+		Sign:      sign,
 	})
 	for _, n := range names {
 		id := interest.TopicID(objfmt.TopicID(n))
@@ -151,6 +165,9 @@ func newAnnouncer(c config, names []string, log *slog.Logger) (*announcer, error
 		a.client.Set(id, ext)
 	}
 	attrs := []any{"upstreams", ups, "announce_from", bind.String(), "topics", len(names)}
+	if keyPub != "" {
+		attrs = append(attrs, "interest_key", keyPub)
+	}
 	if deliverTo.IsValid() {
 		attrs = append(attrs, "deliver_to", deliverTo.String())
 	}
@@ -384,13 +401,15 @@ func (a *announcer) watch(ctx context.Context) {
 // describes. It keeps no clock, so a test can drive it a step at a time.
 type edgeWatch struct {
 	log      *slog.Logger
-	answered map[netip.AddrPort]bool // has answered at least once
-	noted    map[netip.AddrPort]bool // its silence has been logged
-	warned   bool                    // the last look found no edge answering
+	answered map[netip.AddrPort]bool   // has answered at least once
+	noted    map[netip.AddrPort]bool   // its silence has been logged
+	warned   bool                      // the last look found no edge answering
+	refused  map[netip.AddrPort]uint64 // signature refusals already logged
 }
 
 func newEdgeWatch(log *slog.Logger) *edgeWatch {
-	return &edgeWatch{log: log, answered: map[netip.AddrPort]bool{}, noted: map[netip.AddrPort]bool{}}
+	return &edgeWatch{log: log, answered: map[netip.AddrPort]bool{}, noted: map[netip.AddrPort]bool{},
+		refused: map[netip.AddrPort]uint64{}}
 }
 
 func (w *edgeWatch) step(ups []interest.UpstreamInfo) {
@@ -409,6 +428,13 @@ func (w *edgeWatch) step(ups []interest.UpstreamInfo) {
 	noneAnswers := reachable == 0 && silent > 0
 	for _, u := range ups {
 		addr := u.Addr.String()
+		if n := u.Stats.Signature; n > w.refused[u.Addr] {
+			// Said once per new refusal seen, not at every look.
+			w.refused[u.Addr] = n
+			w.log.Warn("TOPIC INTEREST: the edge refused this bridge's signature", "upstream", addr,
+				"consequence", "nothing this bridge announces is applied there",
+				"fix", "register the key -interest-key-file holds for the tunnel, or set -interest-key-file if the tunnel takes signed interest only")
+		}
 		switch {
 		case u.Reachable:
 			// Said for an edge whose silence was logged, and for the first edge
@@ -514,5 +540,36 @@ func (a *announcer) collect(ch chan<- prometheus.Metric) {
 		counter(ch, descInterestEvents, u.Stats.Syncs, addr, "sync")
 		counter(ch, descInterestEvents, u.Stats.Tokens, addr, "token")
 		counter(ch, descInterestEvents, u.Stats.Mismatches, addr, "mismatch")
+		counter(ch, descInterestEvents, u.Stats.Signature, addr, "signature_refused")
+		counter(ch, descInterestEvents, u.Stats.SignErrors, addr, "sign_error")
 	}
+}
+
+// loadInterestKey reads an interest key file: the private key as 64 hex
+// characters, readable by its owner only. It returns the signer and the
+// public key in hex, which the customer registers for its tunnel.
+func loadInterestKey(path string) (func([]byte) ([]byte, error), string, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, "", fmt.Errorf("-interest-key-file: %w", err)
+	}
+	defer func() { _ = f.Close() }()
+	// The mode is checked on the file opened, before the secret is read.
+	fi, err := f.Stat()
+	if err != nil {
+		return nil, "", fmt.Errorf("-interest-key-file: %w", err)
+	}
+	if fi.Mode().Perm()&0o077 != 0 {
+		return nil, "", fmt.Errorf("-interest-key-file %s is readable by others (mode %v); chmod 600 it", path, fi.Mode().Perm())
+	}
+	b, err := io.ReadAll(io.LimitReader(f, 4096))
+	if err != nil {
+		return nil, "", fmt.Errorf("-interest-key-file: %w", err)
+	}
+	raw, err := hex.DecodeString(strings.TrimSpace(string(b)))
+	if err != nil || len(raw) != 32 {
+		return nil, "", fmt.Errorf("-interest-key-file %s: want a 32-byte private key in hex", path)
+	}
+	priv, pub := ec.PrivateKeyFromBytes(raw)
+	return interestsig.Signer(priv), hex.EncodeToString(pub.Compressed()), nil
 }
