@@ -1,0 +1,380 @@
+package main
+
+import (
+	"bytes"
+	"context"
+	"log/slog"
+	"net/netip"
+	"path/filepath"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/bsv-blockchain/go-sdk/chainhash"
+	ec "github.com/bsv-blockchain/go-sdk/primitives/ec"
+	"github.com/bsv-blockchain/go-sdk/script"
+	"github.com/bsv-blockchain/go-sdk/transaction"
+	"github.com/bsv-blockchain/go-sdk/transaction/chaintracker"
+	"github.com/bsv-blockchain/go-sdk/wallet"
+
+	"github.com/lightwebinc/bcommon/door"
+	"github.com/lightwebinc/bcommon/goldentest"
+	"github.com/lightwebinc/bcommon/interestsig"
+	"github.com/lightwebinc/bcommon/postage"
+	"github.com/lightwebinc/shard-common/interest"
+	"github.com/lightwebinc/shard-common/objfmt"
+)
+
+// lockedTracker is a goldentest.Tracker the sheets' roots are added to while
+// the door reads it.
+type lockedTracker struct {
+	mu sync.Mutex
+	t  goldentest.Tracker
+}
+
+func (l *lockedTracker) add(height uint32, root string) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.t.Roots[height] = root
+}
+
+func (l *lockedTracker) CurrentHeight(ctx context.Context) (uint32, error) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.t.CurrentHeight(ctx)
+}
+
+func (l *lockedTracker) IsValidRootForHeight(ctx context.Context, root *chainhash.Hash, height uint32) (bool, error) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.t.IsValidRootForHeight(ctx, root, height)
+}
+
+type memSeen map[postage.Outpoint][32]byte
+
+func (s memSeen) Lookup(o postage.Outpoint) ([32]byte, bool) { c, ok := s[o]; return c, ok }
+func (s memSeen) Add(o postage.Outpoint, c [32]byte, _ uint32) error {
+	s[o] = c
+	return nil
+}
+func (memSeen) Sync() error   { return nil }
+func (memSeen) Floor() uint32 { return 0 }
+
+// usedSeen holds every stamp used by another carrier already.
+type usedSeen struct{ memSeen }
+
+func (usedSeen) Lookup(postage.Outpoint) ([32]byte, bool) { return [32]byte{1}, true }
+
+// edgeDoor is an edge's authorizer reduced to a door: a signed sender buys
+// topics past its quota with stamps, as the edge's terminus does.
+type edgeDoor struct {
+	d       *door.Door
+	objects atomic.Int64 // sheets handed over
+}
+
+func (e *edgeDoor) Verify(_ string, _ netip.AddrPort, signed, sig []byte) ([]byte, bool) {
+	if sig == nil {
+		return nil, false
+	}
+	key, err := interestsig.Verify(signed, sig)
+	return key, err == nil
+}
+
+func (e *edgeDoor) Admit(principal string, key []byte, topic interest.TopicID, proof []byte) interest.Status {
+	if len(key) == 0 {
+		return interest.StatusUnsupported
+	}
+	return interest.Status(e.d.Admit(principal, key, topic, proof))
+}
+
+func (e *edgeDoor) Object(principal string, key []byte, kind byte, object []byte) interest.Status {
+	e.objects.Add(1)
+	return interest.Status(e.d.Object(principal, key, kind, object))
+}
+
+func (e *edgeDoor) Terms(principal string) []byte { return e.d.Terms(principal) }
+
+// postageEdge is a running edge with a door, its clock, and the chain its
+// sheets are mined on.
+type postageEdge struct {
+	rcv     *interest.Receiver
+	addr    string
+	auth    *edgeDoor
+	tracker *lockedTracker
+	offset  atomic.Int64 // added to the door's clock
+}
+
+func startPostageEdge(t *testing.T, quota int, seen postage.Seen) *postageEdge {
+	t.Helper()
+	doorKey, _ := ec.PrivateKeyFromBytes(bytes.Repeat([]byte{9}, 32))
+	dw, err := wallet.NewCompletedProtoWallet(doorKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	e := &postageEdge{tracker: &lockedTracker{t: goldentest.Tracker{Roots: map[uint32]string{}, Tip: 300}}}
+	v := &postage.Verifier{Headers: e.tracker, Policy: postage.Policy{MinValue: 100,
+		To: postage.WalletBinder(dw, "edge.test"), Seen: seen}}
+	d, err := door.New(door.Config{Verifier: v, Door: doorKey.PubKey(), Period: time.Hour, Renew: 10 * time.Minute,
+		Now: func() time.Time { return time.Now().Add(time.Duration(e.offset.Load())) }})
+	if err != nil {
+		t.Fatal(err)
+	}
+	e.auth = &edgeDoor{d: d}
+	// A lifetime of three seconds: a refresh every second, so the door is
+	// asked again soon after its clock moves.
+	e.rcv, e.addr, _ = startReceiver(t, interest.ReceiverConfig{
+		Policy: &edgePolicy{quota: quota}, Authorizer: e.auth,
+		Lifetimes: interest.Lifetimes{Min: 3, Default: 3, Max: 3},
+	})
+	return e
+}
+
+// startPostageBridge runs an announcer with a postage home whose sheets are
+// mined on the edge's chain at once.
+func startPostageBridge(t *testing.T, e *postageEdge, names []string, logs *syncBuffer) (a *announcer, funded, offset *atomic.Int64) {
+	t.Helper()
+	a, err := newAnnouncer(config{
+		interestUpstream: e.addr, interestBind: "[::1]:0", interestLabel: "postage-test",
+		postageHome: filepath.Join(t.TempDir(), "home"), postageSettle: "arc:https://arc.invalid",
+		postageChain: "woc:test", postageSheet: 4,
+	}, names, e.tracker, slog.New(slog.NewTextHandler(logs, nil)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(a.postage.unlock)
+	funded = &atomic.Int64{}
+	height := uint32(290)
+	a.postage.fund = func(_ context.Context, lock *script.Script, sats uint64, count int) (*transaction.Transaction, *transaction.MerklePath, uint32, error) {
+		funded.Add(1)
+		height++
+		nowhere := chainhash.Hash(bytes.Repeat([]byte{byte(height)}, 32))
+		sheet := transaction.NewTransaction()
+		sheet.AddInput(&transaction.TransactionInput{SourceTXID: &nowhere, UnlockingScript: &script.Script{},
+			SequenceNumber: transaction.MaxTxInSequenceNum})
+		for range count {
+			sheet.AddOutput(&transaction.TransactionOutput{Satoshis: sats, LockingScript: lock})
+		}
+		goldentest.Proven(sheet, height)
+		e.tracker.add(height, sheet.TxID().String())
+		return sheet, sheet.MerklePath, height, nil
+	}
+	a.watchEvery = 20 * time.Millisecond
+	a.postage.every = 20 * time.Millisecond
+	// No least gap: what keeps one stamp to a topic here is the carrier in
+	// flight until the edge answers.
+	a.postage.gap = 0
+	offset = &atomic.Int64{}
+	a.postage.now = func() time.Time { return time.Now().Add(time.Duration(offset.Load())) }
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() { done <- a.Serve(ctx) }()
+	t.Cleanup(func() {
+		cancel()
+		if err := <-done; err != nil {
+			t.Errorf("serve: %v", err)
+		}
+	})
+	return a, funded, offset
+}
+
+func eventually(t *testing.T, what string, logs *syncBuffer, ok func() bool) {
+	t.Helper()
+	deadline := time.Now().Add(15 * time.Second)
+	for !ok() {
+		if time.Now().After(deadline) {
+			t.Fatalf("%s did not happen:\n%s", what, logs.String())
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+}
+
+func tid(n string) interest.TopicID { return interest.TopicID(objfmt.TopicID(n)) }
+
+// The quota covers one topic; the bridge buys the other two with one stamp
+// each, from one sheet handed over once. Refreshes buy nothing more. When
+// the stamps' period nears its end, each topic is renewed once.
+func TestPostageBuysPastTheQuota(t *testing.T) {
+	e := startPostageEdge(t, 1, memSeen{})
+	var logs syncBuffer
+	names := []string{"tm_a", "tm_b", "tm_c"}
+	a, funded, _ := startPostageBridge(t, e, names, &logs)
+
+	eventually(t, "every topic live", &logs, func() bool { return len(e.rcv.Live("consumer")) == 3 })
+	m := gather(t, a)
+	if m["overlay_bridge_interest_postage_total/stamp"] != 2 || m["overlay_bridge_interest_postage_total/sheet"] != 1 {
+		t.Fatalf("postage: %v", m)
+	}
+	// Several refreshes: nothing more is bought.
+	time.Sleep(2500 * time.Millisecond)
+	m = gather(t, a)
+	if m["overlay_bridge_interest_postage_total/stamp"] != 2 || m["overlay_bridge_interest_postage_total/sheet"] != 1 {
+		t.Fatalf("bought more on refresh: %v\n%s", m, logs.String())
+	}
+	if n := funded.Load(); n != 1 {
+		t.Errorf("%d sheets minted, want 1", n)
+	}
+	if n := e.auth.objects.Load(); n != 1 {
+		t.Errorf("the edge took %d sheets, want 1", n)
+	}
+	for _, ps := range e.rcv.PrincipalStats() {
+		if ps.Principal == "consumer" && ps.Bought != 2 {
+			t.Errorf("bought %d at the edge, want 2", ps.Bought)
+		}
+	}
+	if m["overlay_bridge_interest_topics/ok"] != 3 {
+		t.Errorf("topics ok = %v, want 3", m["overlay_bridge_interest_topics/ok"])
+	}
+	if got := perTopic(&logs, names); len(got) != 2 || got["tm_a"]+got["tm_b"]+got["tm_c"] != 2 {
+		t.Fatalf("stamps by topic %v, want one each for two topics", got)
+	}
+}
+
+// perTopic counts the stamps bought for each topic, from the log.
+func perTopic(logs *syncBuffer, names []string) map[string]int {
+	out := map[string]int{}
+	for _, l := range strings.Split(logs.String(), "\n") {
+		if strings.Contains(l, "topic bought with a stamp") {
+			for _, n := range names {
+				if strings.Contains(l, "topic="+n+" ") {
+					out[n]++
+				}
+			}
+		}
+	}
+	return out
+}
+
+// A topic is renewed once when the edge says its stamp's period ends soon,
+// and once when the period has nearly run on this bridge's clock, whether
+// the edge says so or not.
+func TestPostageRenews(t *testing.T) {
+	e := startPostageEdge(t, 0, memSeen{})
+	var logs syncBuffer
+	names := []string{"tm_a", "tm_b"}
+	a, funded, offset := startPostageBridge(t, e, names, &logs)
+	stamps := func() float64 { return gather(t, a)["overlay_bridge_interest_postage_total/stamp"] }
+	eventually(t, "every topic live", &logs, func() bool { return len(e.rcv.Live("consumer")) == 2 })
+	if n := stamps(); n != 2 {
+		t.Fatalf("%v stamps, want 2", n)
+	}
+
+	// Fifty-five minutes on at the door: the period ends within its renewal
+	// window. The edge says so when it next hears the records, here on the
+	// replay after it forgot this bridge.
+	e.offset.Store(int64(55 * time.Minute))
+	e.rcv.DropPrincipal("consumer")
+	eventually(t, "renewal on the edge's word", &logs, func() bool { return stamps() == 4 })
+	eventually(t, "renewed topics served", &logs, func() bool {
+		m := gather(t, a)
+		return m["overlay_bridge_interest_topics/ok"] == 2 && len(e.rcv.Live("consumer")) == 2
+	})
+	time.Sleep(2500 * time.Millisecond)
+	if n := stamps(); n != 4 {
+		t.Fatalf("%v stamps after the renewal settled, want 4:\n%s", n, logs.String())
+	}
+	if !strings.Contains(logs.String(), "ends soon; buying the next") {
+		t.Errorf("the renewal was not said:\n%s", logs.String())
+	}
+
+	// An hour on at the bridge: nine tenths of the period since the last
+	// stamps, so each topic is renewed though the edge has said nothing.
+	offset.Store(int64(time.Hour))
+	eventually(t, "renewal on the bridge's clock", &logs, func() bool { return stamps() == 6 })
+	time.Sleep(2500 * time.Millisecond)
+	m := gather(t, a)
+	if m["overlay_bridge_interest_postage_total/stamp"] != 6 || m["overlay_bridge_interest_postage_total/sheet"] != 2 {
+		t.Fatalf("after the renewals: %v\n%s", m, logs.String())
+	}
+	if n := funded.Load(); n != 2 {
+		t.Errorf("%d sheets minted for 6 stamps of 4 a sheet, want 2", n)
+	}
+	for _, n := range names {
+		if c := perTopic(&logs, names)[n]; c != 3 {
+			t.Errorf("%s: %d stamps, want 3", n, c)
+		}
+	}
+	if !e.rcv.IsLive("consumer", tid("tm_a")) || !e.rcv.IsLive("consumer", tid("tm_b")) {
+		t.Errorf("live after the renewals: %v", e.rcv.Live("consumer"))
+	}
+}
+
+// A stamp the door refuses is said once and not bought again.
+func TestPostageRefusedDoesNotLoop(t *testing.T) {
+	// The door holds every stamp used by another carrier already.
+	e := startPostageEdge(t, 0, usedSeen{memSeen{}})
+	var logs syncBuffer
+	a, _, _ := startPostageBridge(t, e, []string{"tm_refused"}, &logs)
+	eventually(t, "a refusal", &logs, func() bool { return a.client.Status(tid("tm_refused")) == interest.StatusProofRefused })
+	time.Sleep(3 * time.Second)
+	m := gather(t, a)
+	if m["overlay_bridge_interest_postage_total/stamp"] != 1 {
+		t.Fatalf("stamps %v after a refusal, want 1:\n%s", m["overlay_bridge_interest_postage_total/stamp"], logs.String())
+	}
+	if n := strings.Count(logs.String(), "refused the stamp"); n != 1 {
+		t.Errorf("the refusal was said %d times, want once:\n%s", n, logs.String())
+	}
+	if e.rcv.IsLive("consumer", tid("tm_refused")) {
+		t.Error("a refused topic is live")
+	}
+}
+
+func TestPostageFlags(t *testing.T) {
+	base := func(f func(*config)) config {
+		c := config{interestUpstream: "[::1]:8729", interestBind: "[::]:0", interestLabel: "t",
+			postageHome: t.TempDir(), postageSettle: "arc:https://arc.invalid", postageChain: "woc:test", postageSheet: defaultSheet}
+		f(&c)
+		return c
+	}
+	cases := map[string]config{
+		"-postage-settle, -postage-chain needs -postage-home": {interestBind: "[::]:0", postageSettle: "arc:https://x.invalid", postageChain: "woc:test"},
+		"-postage-sheet needs -postage-home":                  {interestUpstream: "[::1]:8729", interestBind: "[::]:0", postageSheet: 5},
+		"mutually exclusive":                                  base(func(c *config) { c.interestKeyFile = "/nonexistent" }),
+		"needs -interest-upstream":                            base(func(c *config) { c.interestUpstream = "" }),
+		"exactly one -interest-upstream":                      base(func(c *config) { c.interestUpstream = "[::1]:8729,[::1]:8730" }),
+		"needs -postage-settle":                               base(func(c *config) { c.postageSettle = "" }),
+		"needs -postage-chain":                                base(func(c *config) { c.postageChain = "" }),
+		"-postage-sheet 0":                                    base(func(c *config) { c.postageSheet = 0 }),
+		"-postage-sheet 1024":                                 base(func(c *config) { c.postageSheet = 1024 }),
+		`-postage-settle "nonsense"`:                          base(func(c *config) { c.postageSettle = "nonsense" }),
+		`-postage-chain "nonsense"`:                           base(func(c *config) { c.postageChain = "nonsense" }),
+		"needs -postage-headers":                              base(func(*config) {}), // no chain of the bridge's own
+	}
+	tr := &goldentest.Tracker{Roots: map[uint32]string{}}
+	for want, c := range cases {
+		var tracker chaintracker.ChainTracker = tr
+		if want == "needs -postage-headers" {
+			tracker = nil
+		}
+		if _, err := newAnnouncer(c, []string{"tm_a"}, tracker, slog.Default()); err == nil || !strings.Contains(err.Error(), want) {
+			t.Errorf("%s: error %v", want, err)
+		}
+	}
+	// Without -postage-home and its flags nothing changes.
+	if a, err := newAnnouncer(config{interestUpstream: "[::1]:8729", interestBind: "[::]:0", interestLabel: "t", postageSheet: defaultSheet},
+		[]string{"tm_a"}, nil, slog.Default()); err != nil || a.postage != nil {
+		t.Fatalf("postage off: %v %v", a, err)
+	}
+	// A home is created on first use and opened after; its identity signs.
+	home := filepath.Join(t.TempDir(), "home")
+	c := base(func(c *config) { c.postageHome = home })
+	a, err := newAnnouncer(c, []string{"tm_a"}, tr, slog.Default())
+	if err != nil {
+		t.Fatal(err)
+	}
+	id := a.postage.sg.IdentityHex()
+	a.postage.unlock()
+	b, err := newAnnouncer(c, []string{"tm_a"}, tr, slog.Default())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer b.postage.unlock()
+	if b.postage.sg.IdentityHex() != id {
+		t.Fatalf("the home's identity changed: %s, then %s", id, b.postage.sg.IdentityHex())
+	}
+	// A second process (here, a second open) is refused while one holds it.
+	if _, err := newAnnouncer(c, []string{"tm_a"}, tr, slog.Default()); err == nil || !strings.Contains(err.Error(), "in use") {
+		t.Fatalf("a home in use opened twice: %v", err)
+	}
+}
