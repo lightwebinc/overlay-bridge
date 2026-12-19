@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"context"
+	"errors"
 	"log/slog"
 	"net"
 	"net/netip"
@@ -627,5 +628,26 @@ func TestPostageTimedRenewalOnlyWhenHeld(t *testing.T) {
 		if n := stamps(); n != 1 {
 			t.Fatalf("answer %v: %v stamps, want 1\n%s", st, n, logs.String())
 		}
+	}
+}
+
+// A sheet the chain will not take is not signed again on every step: each
+// failure doubles the wait before the next purchase, and the bridge goes on
+// trying.
+func TestPostageFailedSheetBacksOff(t *testing.T) {
+	e := startPostageEdge(t, 0, newSeen)
+	var logs syncBuffer
+	var tries atomic.Int64
+	startPostageBridge(t, e, []string{"tm_a"}, &logs, func(b *buyer) {
+		b.fund = func(context.Context, *script.Script, uint64, int) (*transaction.Transaction, *transaction.MerklePath, uint32, error) {
+			tries.Add(1)
+			return nil, nil, 0, errors.New("the chain refused the sheet")
+		}
+	})
+	eventually(t, "a first try", &logs, func() bool { return tries.Load() > 0 })
+	time.Sleep(1500 * time.Millisecond)
+	// Steps every 20 ms; waits of 100, 200, 400, 400 ms between tries.
+	if n := tries.Load(); n < 2 || n > 8 {
+		t.Fatalf("%d sheets tried in 1.5 s, want 2 to 8:\n%s", n, logs.String())
 	}
 }

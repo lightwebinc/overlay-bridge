@@ -170,6 +170,12 @@ type buyer struct {
 	noSale  string // why the edge sells nothing, said once
 	failMsg string // the last failure logged
 	failAt  time.Time
+	// buyAfter holds purchases off after one failed: each failure doubles
+	// the wait, from retryMin to retryMax, and a purchase made resets it.
+	// Without it a sheet the chain would not take was signed again from
+	// another coin on every step.
+	buyAfter   time.Time
+	buyBackoff time.Duration
 }
 
 type purchase struct {
@@ -468,6 +474,9 @@ func (b *buyer) step(ctx context.Context, a *announcer) {
 		return
 	}
 	if !b.recover(ctx, key, trees) {
+		return
+	}
+	if now.Before(b.buyAfter) {
 		return
 	}
 	for _, id := range want {
@@ -868,6 +877,7 @@ func (b *buyer) buy(ctx context.Context, a *announcer, up interest.UpstreamInfo,
 	b.stamps++
 	b.mu.Unlock()
 	a.client.Set(id, ext)
+	b.buyBackoff, b.buyAfter = 0, time.Time{}
 	b.log.Info("postage: topic bought with a stamp", "topic", name, "sheet", txid, "stamp", vout, "sats", stampSats(t))
 	return true
 }
@@ -875,13 +885,15 @@ func (b *buyer) buy(ctx context.Context, a *announcer, up interest.UpstreamInfo,
 // fail logs a failure to buy: a new one at once, the same one at most once
 // a minute.
 func (b *buyer) fail(what string, err error) {
+	b.buyBackoff = min(max(2*b.buyBackoff, b.retryMin), b.retryMax)
+	b.buyAfter = time.Now().Add(b.buyBackoff)
 	msg := what + ": " + err.Error()
 	if msg == b.failMsg && time.Since(b.failAt) < time.Minute {
 		return
 	}
 	b.failMsg, b.failAt = msg, time.Now()
 	b.log.Warn("POSTAGE: cannot buy a topic", "what", what, "err", err,
-		"consequence", "topics past the interest quota are not delivered until it is; tried again")
+		"consequence", "topics past the interest quota are not delivered until it is", "retry_in", b.buyBackoff)
 }
 
 var descInterestPostage = prometheus.NewDesc("overlay_bridge_interest_postage_total",
