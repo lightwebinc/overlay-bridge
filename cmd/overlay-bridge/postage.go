@@ -455,6 +455,7 @@ func (b *buyer) step(ctx context.Context, a *announcer) {
 	}
 	want := b.wanted(sts, b.now(), renew, now.Sub(b.sessionAt) >= b.settle)
 	if len(want) == 0 {
+		b.buyBackoff, b.buyAfter = 0, time.Time{}
 		return
 	}
 	if why != "" {
@@ -470,7 +471,7 @@ func (b *buyer) step(ctx context.Context, a *announcer) {
 	key := sheetKey(terms)
 	trees, params, kid, err := b.treesFor(terms.Door, stampSats(terms))
 	if err != nil {
-		b.fail("the edge's door key", err)
+		b.failBuy("the edge's door key", err)
 		return
 	}
 	if !b.recover(ctx, key, trees) {
@@ -822,7 +823,7 @@ func (b *buyer) buy(ctx context.Context, a *announcer, up interest.UpstreamInfo,
 			b.fail("no coin to buy a sheet of stamps with: pay the fund address "+addr, err)
 			return false
 		}
-		b.fail("a sheet of stamps", err)
+		b.failBuy("a sheet of stamps", err)
 		return false
 	}
 	if tx.MerklePath == nil {
@@ -836,7 +837,7 @@ func (b *buyer) buy(ctx context.Context, a *announcer, up interest.UpstreamInfo,
 	if s == nil {
 		forms, err := sheetForms(tx)
 		if err != nil {
-			b.fail("the sheet "+txid, err)
+			b.failBuy("the sheet "+txid, err)
 			return false
 		}
 		s = &sheetInfo{txid: txid, key: sheetKey(t), forms: forms}
@@ -868,7 +869,7 @@ func (b *buyer) buy(ctx context.Context, a *announcer, up interest.UpstreamInfo,
 	in := postage.Interest{Topic: id, Identity: b.identity, Door: t.Door, SheetKeyID: kid}
 	c, err := carrier.Mint(ctx, b.sg, b.sg.Originator, params, in.Bytes(), tx, vout)
 	if err != nil {
-		b.fail("a stamp's carrier", err)
+		b.failBuy("a stamp's carrier", err)
 		return false
 	}
 	ext := interest.AppendProof(bytes.Clone(a.ext), door.ProofCarrier, c.Bytes())
@@ -884,16 +885,23 @@ func (b *buyer) buy(ctx context.Context, a *announcer, up interest.UpstreamInfo,
 
 // fail logs a failure to buy: a new one at once, the same one at most once
 // a minute.
-func (b *buyer) fail(what string, err error) {
+// failBuy is fail for a purchase that went wrong part way (a sheet the chain
+// would not take, a carrier not made): the next purchase waits, longer each
+// time. Waiting for a sheet to mine, or for coin, is not such a failure.
+func (b *buyer) failBuy(what string, err error) {
 	b.buyBackoff = min(max(2*b.buyBackoff, b.retryMin), b.retryMax)
 	b.buyAfter = time.Now().Add(b.buyBackoff)
+	b.fail(what, err)
+}
+
+func (b *buyer) fail(what string, err error) {
 	msg := what + ": " + err.Error()
 	if msg == b.failMsg && time.Since(b.failAt) < time.Minute {
 		return
 	}
 	b.failMsg, b.failAt = msg, time.Now()
 	b.log.Warn("POSTAGE: cannot buy a topic", "what", what, "err", err,
-		"consequence", "topics past the interest quota are not delivered until it is", "retry_in", b.buyBackoff)
+		"consequence", "topics past the interest quota are not delivered until it is; tried again")
 }
 
 var descInterestPostage = prometheus.NewDesc("overlay_bridge_interest_postage_total",
