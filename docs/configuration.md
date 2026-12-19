@@ -291,7 +291,7 @@ shadow metrics. The feed and the facade route alike.
 | `-header-warm-timeout` | `1m` | ceiling on the warm-up; the bridge then starts with what it loaded. With `-header-source`: how long the lanes wait for the chain to catch up with its sources; past it the bridge starts and answers nothing from the chain until it has |
 | `-header-source` | none | keep the **whole chain**, every header checked by this process: a comma list of `kind=URL`, kinds `chaintracks` (a chaintracks v2 base: a `bheaderd`, another bridge run this way, a broadcaster; it is followed, and at least one is required) and `bulk` (a folder of header files, read once). Needs `-header-network`. See [The whole chain](#the-whole-chain) |
 | `-header-dir` | none | with `-header-source`: the directory the chain is kept in, so it survives a restart. Empty keeps it in memory |
-| `-header-network` | none | required with `-header-source`: `main`, `test`, `regtest`, or the path of a private chain's profile. The network is never guessed from another flag |
+| `-header-network` | none | required with `-header-source`: `main`, `test`, `regtest`, or the path of a private chain's profile. The network is never guessed from another flag. With `-postage-home` and no `-header-source` it names the chain of the postage home's fund address and of `-postage-import coinbase` |
 
 `-header-min-bits` is the security-relevant one. A header carries the target it
 claims to meet, so checking it only against itself is a check the sender writes

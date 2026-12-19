@@ -133,6 +133,13 @@ func TestHeaderChainFlags(t *testing.T) {
 			t.Errorf("%+v: %v", c, err)
 		}
 	}
+	// With a postage home and no source, the network names the home's chain.
+	if err := (config{mode: "sink", headerNetwork: "regtest", postageHome: "h"}).validate(); err != nil && strings.Contains(err.Error(), "-header-network") {
+		t.Errorf("a postage home on regtest: %v", err)
+	}
+	if err := (config{mode: "sink", headerNetwork: "/nonexistent/profile.json", postageHome: "h"}).validate(); err == nil || !strings.Contains(err.Error(), "-header-network") {
+		t.Errorf("a postage home on a network that is not one: %v", err)
+	}
 	// The network is always said: the regression-test floor names none.
 	if _, err := headerProfile(config{headerMinBits: easyBits}); err == nil || !strings.Contains(err.Error(), "-header-network") {
 		t.Errorf("no network: %v", err)
