@@ -598,7 +598,6 @@ func TestPostageDoorForgetsSheets(t *testing.T) {
 	}
 }
 
-// The edge restarts, and its grants with it: every topic bought is renewed
 // An edge that restarts loses its grants and keeps its record of stamps
 // used: it refuses the carrier it took before, and the bridge buys once.
 func TestPostageRenewsAfterRestart(t *testing.T) {
@@ -663,6 +662,10 @@ func TestPostageWantedAfterRestart(t *testing.T) {
 	// Later, with a renewal period: the free topic is not renewed.
 	if got := b.wanted(map[interest.TopicID]interest.Status{free: interest.StatusOK}, now.Add(time.Hour), time.Minute, true); len(got) != 0 {
 		t.Fatalf("wanted %v for a topic in a free slot", got)
+	}
+	// A free topic whose period the edge says ends soon is bought.
+	if got := b.wanted(map[interest.TopicID]interest.Status{free: interest.StatusProofEnding}, now.Add(time.Hour), time.Minute, true); len(got) != 1 {
+		t.Fatalf("wanted %v for a free topic whose period ends", got)
 	}
 	// An answer from the old session made it look free; the new session
 	// refuses the carrier: a stamp is bought.
