@@ -124,6 +124,39 @@ minute is spent on a topic. The home records every sheet before it is
 sent to be mined, so a bridge stopped while a sheet waits for its block
 settles it at the next start rather than paying for another.
 
+Each sheet's stamps are worth the door's floor when it was minted. When
+the floor the edge offers rises, the next topic is bought from a new sheet
+at the new floor; should it come back down, the earlier sheet is used
+again. The bridge reads the edge's terms when it starts a session with the
+edge (at start, and after the edge restarts).
+
+A timed renewal costs one stamp a period even for a topic that, since it
+was bought, fits the quota: the edge does not tell the bridge which of its
+topics the quota now covers.
+
+A home is used from one host at a time. The bridge locks it while it runs,
+and the home's `lease` file names the host that uses it. Moving a home to
+another host means moving it, `lease` file and all, and removing that file
+once nothing on the old host uses the home.
+
+To credit the pool, pay the fund address the bridge logs at start from a
+wallet of your own, then run the bridge once with the home and one of:
+
+| Flag | Meaning |
+|---|---|
+| `-postage-import TXID` | import the mined payment with this txid, fetched from `-postage-chain` and checked against `-postage-headers` (both required) |
+| `-postage-import-beef FILE` | import the payment in this BEEF file (binary or hex), checked against `-postage-headers` (required). The payment must have mined |
+| `-postage-import coinbase` | mine 101 blocks to the fund address. Only on a regtest chain you run: needs `-header-network regtest`, `-postage-settle rpc:URL` and `-postage-chain asset:URL` |
+
+The run prints what it added and the pool's balance, and exits without
+starting the bridge:
+
+```sh
+overlay-bridge -postage-home /var/lib/overlay-bridge/postage \
+  -postage-chain woc:main -postage-headers woc:main \
+  -postage-import 0000000000000000000000000000000000000000000000000000000000000000
+```
+
 ### Behind a distributing relay
 
 A host deep inside a consumer's network has no lane of its own at the edge.

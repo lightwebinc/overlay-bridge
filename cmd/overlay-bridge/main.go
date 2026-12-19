@@ -66,6 +66,9 @@ type config struct {
 	postageHeaders string
 	postageSheet   int
 
+	postageImport     string
+	postageImportBEEF string
+
 	engine        string
 	shadowEngine  string
 	shadowWorkers int
@@ -146,6 +149,8 @@ func main() {
 	flag.StringVar(&c.postageChain, "postage-chain", "", "with -postage-home: the chain view a sheet's fate is asked of, for example asset:http://node:8090 or woc:main")
 	flag.StringVar(&c.postageHeaders, "postage-headers", "", "with -postage-home: the header source proofs are checked against; empty = this bridge's own header chain")
 	flag.IntVar(&c.postageSheet, "postage-sheet", defaultSheet, "with -postage-home: stamps a sheet holds, from 1 to 1023")
+	flag.StringVar(&c.postageImport, "postage-import", "", "run once and exit: credit the -postage-home pool with the mined payment of this txid to its fund address, fetched from -postage-chain and checked against -postage-headers; or \"coinbase\" to mine 101 blocks to it (only a regtest chain you run: -header-network regtest, -postage-settle rpc:URL, -postage-chain asset:URL)")
+	flag.StringVar(&c.postageImportBEEF, "postage-import-beef", "", "run once and exit: credit the -postage-home pool with the payment in this BEEF file (binary or hex), checked against -postage-headers")
 	flag.StringVar(&c.engine, "engine", "", "BRC-22 submit base, root-mounted, no /api/v1 prefix")
 	flag.StringVar(&c.shadowEngine, "shadow-engine", "", "a second BRC-22 submit base fed every object the primary is fed, asynchronously, and compared per topic; empty = off")
 	flag.IntVar(&c.shadowWorkers, "shadow-workers", 2, "concurrent shadow submits")
@@ -203,6 +208,16 @@ func main() {
 	}
 
 	log := slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: slog.LevelInfo}))
+	if c.importing() {
+		ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+		err := runPostageImport(ctx, c, os.Stdout)
+		stop()
+		if err != nil {
+			log.Error("postage import", "err", err)
+			os.Exit(1)
+		}
+		return
+	}
 	if err := run(c, log); err != nil && !errors.Is(err, context.Canceled) {
 		log.Error("exiting", "err", err)
 		os.Exit(1)

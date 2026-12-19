@@ -66,7 +66,14 @@ func startEdge(t *testing.T, pol *edgePolicy) (rcv *interest.Receiver, addr stri
 // startReceiver is startEdge with the receiver's whole configuration.
 func startReceiver(t *testing.T, cfg interest.ReceiverConfig) (rcv *interest.Receiver, addr string, stop func()) {
 	t.Helper()
-	conn, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv6loopback})
+	return startReceiverAt(t, cfg, &net.UDPAddr{IP: net.IPv6loopback})
+}
+
+// startReceiverAt is startReceiver on a given address, for an edge that
+// restarts where it was.
+func startReceiverAt(t *testing.T, cfg interest.ReceiverConfig, at *net.UDPAddr) (rcv *interest.Receiver, addr string, stop func()) {
+	t.Helper()
+	conn, err := net.ListenUDP("udp", at)
 	if err != nil {
 		t.Skipf("no IPv6 loopback: %v", err)
 	}

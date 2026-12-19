@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -146,12 +145,12 @@ type buyer struct {
 	sheets uint64 // sheets handed to the edge
 
 	// The rest belongs to the goroutine that runs step.
-	trees        map[[33]byte]*producer.Trees
-	recovered    map[string]time.Time // last recovery of each door's records
-	sheet        string               // the sheet last handed over
-	refusedSheet string               // a sheet the edge refused, said once
-	noSale       string               // why the edge sells nothing, said once
-	failMsg      string               // the last failure logged
+	trees        map[string]*producer.Trees // by sheetKey
+	recovered    map[string]time.Time       // last recovery of each door's records
+	sheet        string                     // the sheet last handed over
+	refusedSheet string                     // a sheet the edge refused, said once
+	noSale       string                     // why the edge sells nothing, said once
+	failMsg      string                     // the last failure logged
 	failAt       time.Time
 }
 
@@ -198,12 +197,12 @@ func newBuyer(c config, tracker chaintracker.ChainTracker, log *slog.Logger) (*b
 		return nil, err
 	}
 	e.Originator = postageOriginator
-	e.Mainnet = c.headerNetwork == "" || c.headerNetwork == "main"
+	e.Mainnet = postageMainnet(c)
 	sg := e.Signer()
 	b := &buyer{
 		log: log, e: e, sg: sg, priv: priv, count: c.postageSheet, state: st, unlock: unlock,
 		every: time.Second, gap: buyGap, now: time.Now,
-		bought: map[interest.TopicID]*purchase{}, trees: map[[33]byte]*producer.Trees{}, recovered: map[string]time.Time{},
+		bought: map[interest.TopicID]*purchase{}, trees: map[string]*producer.Trees{}, recovered: map[string]time.Time{},
 	}
 	copy(b.identity[:], priv.PubKey().Compressed())
 	kept := &producer.Kept{Load: func(txid string) (*transaction.Transaction, error) {
@@ -278,6 +277,10 @@ func openPostageHome(dir string) (e *bwallet.Embedded, priv *ec.PrivateKey, unlo
 	}
 	return e, priv, unlock, created, nil
 }
+
+// postageMainnet reports whether the fund address is a mainnet one: unless
+// -header-network names another chain.
+func postageMainnet(c config) bool { return c.headerNetwork == "" || c.headerNetwork == "main" }
 
 // sheetKeyID is what a sheet's stamp keys derive from, for one door: the
 // first 16 bytes of SHA-256("topic interest sheet" || identity || door).
@@ -379,7 +382,7 @@ func (b *buyer) step(ctx context.Context, a *announcer) {
 		b.fail("the edge's door key", err)
 		return
 	}
-	if !b.recover(ctx, hex.EncodeToString(terms.Door[:]), trees) {
+	if !b.recover(ctx, sheetKey(terms), trees) {
 		return
 	}
 	for _, id := range want {
@@ -403,8 +406,20 @@ func parseTerms(raw []byte) (door.Terms, string) {
 	return t, ""
 }
 
-// treesFor is the funding tree lifecycle for the door the terms name: one
-// per door, since every stamp of a sheet is made out to one door.
+// sheetKey names the sheets for a door's terms: the door's key in hex and
+// the stamps' value, the door's floor. Every stamp of a sheet is made out to
+// one door and has one value, so a door whose floor rises is sold stamps
+// from a new sheet at the new floor, never ones it would refuse. Should the
+// floor come back down, the sheets at the earlier floor are used again.
+func sheetKey(t door.Terms) string {
+	return fmt.Sprintf("%x@%d", t.Door[:], stampSats(t))
+}
+
+// stampSats is the value of each stamp for a door's terms.
+func stampSats(t door.Terms) uint64 { return max(t.Floor, 1) }
+
+// treesFor is the funding tree lifecycle for the door the terms name, at
+// its floor (sheetKey).
 func (b *buyer) treesFor(t door.Terms) (*producer.Trees, carrier.Params, [16]byte, error) {
 	doorPub, err := ec.PublicKeyFromBytes(t.Door[:])
 	if err != nil {
@@ -412,14 +427,13 @@ func (b *buyer) treesFor(t door.Terms) (*producer.Trees, carrier.Params, [16]byt
 	}
 	kid := sheetKeyID(b.identity, t.Door)
 	params := postage.InterestParams(kid, doorPub)
-	sats := max(t.Floor, 1)
-	if tr := b.trees[t.Door]; tr != nil {
-		tr.Sats = sats
+	sats := stampSats(t)
+	key := sheetKey(t)
+	if tr := b.trees[key]; tr != nil {
 		return tr, params, kid, nil
 	}
-	doorHex := hex.EncodeToString(t.Door[:])
 	tr := &producer.Trees{
-		Payer: b.payer, State: doorState{b.state, doorHex}, Identity: b.sg.IdentityHex(),
+		Payer: b.payer, State: doorState{b.state, key}, Identity: b.sg.IdentityHex(),
 		Count: b.count, Sats: sats, Funder: "pool",
 		Lock: func(ctx context.Context) (*script.Script, error) {
 			return carrier.FundingLock(ctx, b.sg, b.sg.Originator, params)
@@ -428,11 +442,11 @@ func (b *buyer) treesFor(t door.Terms) (*producer.Trees, carrier.Params, [16]byt
 		// A sheet goes to the door, never onto the overlay plane.
 		Facade: unicast.Kept(), Topic: "tm_overlay_bridge_postage",
 		Prepare: func(tree funding.Tree, coin bwallet.Output) error {
-			return b.state.prepare(doorHex, tree, coin)
+			return b.state.prepare(key, tree, coin)
 		},
 		Displaced: func(tree funding.Tree, by string) {
 			b.log.Warn("POSTAGE: a sheet never mines and is replaced", "sheet", tree.Txid, "spent_by", by)
-			_ = b.state.displaced(doorHex, tree.Txid)
+			_ = b.state.displaced(key, tree.Txid)
 		},
 	}
 	if b.fund != nil {
@@ -444,7 +458,7 @@ func (b *buyer) treesFor(t door.Terms) (*producer.Trees, carrier.Params, [16]byt
 			return b.fund(ctx, lock, tr.Sats, count)
 		}
 	}
-	b.trees[t.Door] = tr
+	b.trees[key] = tr
 	return tr, params, kid, nil
 }
 
@@ -452,15 +466,15 @@ func (b *buyer) treesFor(t door.Terms) (*producer.Trees, carrier.Params, [16]byt
 // as mined, at most once a minute. It reports whether buying may go on: a
 // sheet whose fate the chain view cannot tell yet holds off a new one, which
 // would spend coin on a second sheet while the first may still mine.
-func (b *buyer) recover(ctx context.Context, doorHex string, tr *producer.Trees) bool {
-	pend := b.state.pending(doorHex)
+func (b *buyer) recover(ctx context.Context, key string, tr *producer.Trees) bool {
+	pend := b.state.pending(key)
 	if len(pend) == 0 {
 		return true
 	}
-	if at, ok := b.recovered[doorHex]; ok && time.Since(at) < time.Minute {
+	if at, ok := b.recovered[key]; ok && time.Since(at) < time.Minute {
 		return false
 	}
-	b.recovered[doorHex] = time.Now()
+	b.recovered[key] = time.Now()
 	settled := true
 	for _, p := range pend {
 		r, err := tr.Recover(ctx, p.Tree, p.Coin)
@@ -477,12 +491,12 @@ func (b *buyer) recover(ctx context.Context, doorHex string, tr *producer.Trees)
 		case producer.TreeAdopted, producer.TreeHeld:
 			b.log.Info("postage: a sheet signed earlier is mined", "sheet", p.Tree.Txid, "stamps", r.Tree.Count)
 		case producer.CoinSpent:
-			_ = b.state.dropPending(doorHex, p.Tree.Txid)
+			_ = b.state.dropPending(key, p.Tree.Txid)
 			b.log.Info("postage: a sheet signed earlier never mined; its coin was spent by another transaction", "sheet", p.Tree.Txid, "by", r.By)
 		case producer.CoinReturned:
 			// A sheet handed over an instant before a stop can still land,
 			// so the record is asked about once more.
-			_ = b.state.returned(doorHex, p.Tree.Txid)
+			_ = b.state.returned(key, p.Tree.Txid)
 			b.log.Info("postage: a sheet signed earlier did not reach the chain; its coin is back in the pool", "sheet", p.Tree.Txid)
 		}
 	}
@@ -523,7 +537,7 @@ func (b *buyer) buy(ctx context.Context, a *announcer, up interest.UpstreamInfo,
 	}
 	// The stamp is claimed before anything leaves: a stamp used twice is
 	// refused at the door, and a stamp skipped costs only its face value.
-	if err := b.state.advance(hex.EncodeToString(t.Door[:]), txid, vout+1); err != nil {
+	if err := b.state.advance(sheetKey(t), txid, vout+1); err != nil {
 		b.fail("the postage state", err)
 		return false
 	}
@@ -556,7 +570,7 @@ func (b *buyer) buy(ctx context.Context, a *announcer, up interest.UpstreamInfo,
 		return true // withdrawn meanwhile; the stamp is spent all the same
 	}
 	a.client.Set(id, ext)
-	b.log.Info("postage: topic bought with a stamp", "topic", name, "sheet", txid, "stamp", vout, "sats", t.Floor)
+	b.log.Info("postage: topic bought with a stamp", "topic", name, "sheet", txid, "stamp", vout, "sats", stampSats(t))
 	return true
 }
 
@@ -590,7 +604,8 @@ func (b *buyer) collect(ch chan<- prometheus.Metric) {
 type postageState struct {
 	path string
 	mu   sync.Mutex
-	// Doors is keyed by the door's key in hex.
+	// Doors is keyed by sheetKey: the door's key in hex and the stamps'
+	// value.
 	Doors map[string]*doorRecord `json:"doors"`
 }
 

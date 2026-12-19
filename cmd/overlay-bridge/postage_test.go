@@ -4,8 +4,10 @@ import (
 	"bytes"
 	"context"
 	"log/slog"
+	"net"
 	"net/netip"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -71,7 +73,8 @@ func (usedSeen) Lookup(postage.Outpoint) ([32]byte, bool) { return [32]byte{1}, 
 // topics past its quota with stamps, as the edge's terminus does.
 type edgeDoor struct {
 	d       *door.Door
-	objects atomic.Int64 // sheets handed over
+	objects atomic.Int64  // sheets handed over
+	floor   atomic.Uint64 // when set, the floor the terms offer in place of the door's
 }
 
 func (e *edgeDoor) Verify(_ string, _ netip.AddrPort, signed, sig []byte) ([]byte, bool) {
@@ -94,16 +97,32 @@ func (e *edgeDoor) Object(principal string, key []byte, kind byte, object []byte
 	return interest.Status(e.d.Object(principal, key, kind, object))
 }
 
-func (e *edgeDoor) Terms(principal string) []byte { return e.d.Terms(principal) }
+func (e *edgeDoor) Terms(principal string) []byte {
+	raw := e.d.Terms(principal)
+	if f := e.floor.Load(); f != 0 {
+		t, err := door.ParseTerms(raw)
+		if err != nil {
+			panic(err)
+		}
+		t.Floor = f
+		return t.Bytes()
+	}
+	return raw
+}
 
 // postageEdge is a running edge with a door, its clock, and the chain its
 // sheets are mined on.
 type postageEdge struct {
 	rcv     *interest.Receiver
 	addr    string
+	cfg     interest.ReceiverConfig
+	stop    func()
 	auth    *edgeDoor
 	tracker *lockedTracker
 	offset  atomic.Int64 // added to the door's clock
+
+	mu        sync.Mutex
+	sheetSats []uint64 // each sheet's stamp value, in the order minted
 }
 
 func startPostageEdge(t *testing.T, quota int, seen postage.Seen) *postageEdge {
@@ -124,11 +143,24 @@ func startPostageEdge(t *testing.T, quota int, seen postage.Seen) *postageEdge {
 	e.auth = &edgeDoor{d: d}
 	// A lifetime of three seconds: a refresh every second, so the door is
 	// asked again soon after its clock moves.
-	e.rcv, e.addr, _ = startReceiver(t, interest.ReceiverConfig{
+	e.cfg = interest.ReceiverConfig{
 		Policy: &edgePolicy{quota: quota}, Authorizer: e.auth,
 		Lifetimes: interest.Lifetimes{Min: 3, Default: 3, Max: 3},
-	})
+	}
+	e.rcv, e.addr, e.stop = startReceiver(t, e.cfg)
 	return e
+}
+
+// restart starts the edge's receiver again on its address, with its door
+// as it was: the bridge meets a new session, and asks for the terms again.
+func (e *postageEdge) restart(t *testing.T) {
+	t.Helper()
+	e.stop()
+	ua, err := net.ResolveUDPAddr("udp", e.addr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	e.rcv, _, e.stop = startReceiverAt(t, e.cfg, ua)
 }
 
 // startPostageBridge runs an announcer with a postage home whose sheets are
@@ -148,6 +180,9 @@ func startPostageBridge(t *testing.T, e *postageEdge, names []string, logs *sync
 	height := uint32(290)
 	a.postage.fund = func(_ context.Context, lock *script.Script, sats uint64, count int) (*transaction.Transaction, *transaction.MerklePath, uint32, error) {
 		funded.Add(1)
+		e.mu.Lock()
+		e.sheetSats = append(e.sheetSats, sats)
+		e.mu.Unlock()
 		height++
 		nowhere := chainhash.Hash(bytes.Repeat([]byte{byte(height)}, 32))
 		sheet := transaction.NewTransaction()
@@ -376,5 +411,47 @@ func TestPostageFlags(t *testing.T) {
 	// A second process (here, a second open) is refused while one holds it.
 	if _, err := newAnnouncer(c, []string{"tm_a"}, tr, slog.Default()); err == nil || !strings.Contains(err.Error(), "in use") {
 		t.Fatalf("a home in use opened twice: %v", err)
+	}
+}
+
+// The door's floor rises between two purchases: the next stamp comes from a
+// new sheet at the new floor, not from the sheet whose stamps it would refuse.
+func TestPostageFloorRise(t *testing.T) {
+	e := startPostageEdge(t, 0, memSeen{})
+	var logs syncBuffer
+	a, funded, _ := startPostageBridge(t, e, []string{"tm_a"}, &logs)
+	eventually(t, "the first topic live", &logs, func() bool { return e.rcv.IsLive("consumer", tid("tm_a")) })
+
+	// The edge offers 200 sat from now; the bridge reads the terms again
+	// when it meets a new session, here after the edge restarts.
+	e.auth.floor.Store(200)
+	e.restart(t)
+	eventually(t, "the new terms", &logs, func() bool {
+		ups := a.client.Upstreams()
+		tm, err := door.ParseTerms(ups[0].Terms)
+		return err == nil && tm.Floor == 200
+	})
+	a.update([]string{"tm_a", "tm_b"})
+	eventually(t, "the second topic live", &logs, func() bool { return e.rcv.IsLive("consumer", tid("tm_b")) })
+	if n := funded.Load(); n != 2 {
+		t.Fatalf("%d sheets minted, want 2", n)
+	}
+	e.mu.Lock()
+	sats := slices.Clone(e.sheetSats)
+	e.mu.Unlock()
+	if !slices.Equal(sats, []uint64{100, 200}) {
+		t.Fatalf("sheets of %v sat stamps, want [100 200]", sats)
+	}
+	var line string
+	for _, l := range strings.Split(logs.String(), "\n") {
+		if strings.Contains(l, "topic bought with a stamp") && strings.Contains(l, "topic=tm_b ") {
+			line = l
+		}
+	}
+	if !strings.Contains(line, "stamp=0 ") || !strings.Contains(line, "sats=200") {
+		t.Fatalf("tm_b was not bought with the first stamp of a 200 sat sheet: %q", line)
+	}
+	if got := gather(t, a)["overlay_bridge_interest_postage_total/sheet"]; got != 2 {
+		t.Errorf("sheets handed over %v, want 2", got)
 	}
 }
