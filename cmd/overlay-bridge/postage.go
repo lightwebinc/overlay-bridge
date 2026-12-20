@@ -854,7 +854,11 @@ func (b *buyer) recover(ctx context.Context, key string, tr *producer.Trees) boo
 			if !b.heldSaid[p.Tree.Txid] {
 				b.log.Info("postage: a sheet signed earlier is mined", "sheet", p.Tree.Txid, "stamps", r.Tree.Count)
 			}
-			b.heldSaid[p.Tree.Txid] = r.Outcome == producer.TreeHeld
+			if r.Outcome == producer.TreeHeld {
+				b.heldSaid[p.Tree.Txid] = true
+			} else {
+				delete(b.heldSaid, p.Tree.Txid) // adopted: never asked about again
+			}
 		case producer.CoinSpent:
 			_ = b.state.dropPending(key, p.Tree.Txid)
 			b.log.Info("postage: a sheet signed earlier never mined; its coin was spent by another transaction", "sheet", p.Tree.Txid, "by", r.By)
