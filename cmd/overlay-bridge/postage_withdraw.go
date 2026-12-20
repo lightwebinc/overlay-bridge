@@ -24,9 +24,10 @@ import (
 
 // The postage home's coin pool is emptied by a run of its own: the bridge
 // opens the home, pays every proven coin in the pool to one address, less
-// the miner fee, waits for the block, says what it paid, and exits. Stamps
-// already minted are not coin: they come back to the pool by the bridge's
-// reclaim once their periods have ended, and a later withdrawal takes them.
+// the miner fee, waits for the block, says what it paid, and exits. The
+// home's sheets of stamps are retired first (retireHome), so the coin of
+// their stamps is paid out too: all of it at once, but for sheets with a
+// stamp still inside its period, which a later withdrawal takes.
 //
 // A payment that may have reached the network is never given back to the
 // pool: it may still mine, and a coin handed out again would be spent
@@ -86,6 +87,13 @@ func (b *buyer) withdraw(ctx context.Context, addr string, out io.Writer) error 
 	to, err := p2pkh.Lock(a)
 	if err != nil {
 		return err
+	}
+	b.retireHome(ctx, out)
+	// An interrupt while the reclaims were waited for ends the run here:
+	// coins taken from the pool after it could not be paid out, and would
+	// be kept out as a payment that may have reached the network.
+	if err := ctx.Err(); err != nil {
+		return fmt.Errorf("interrupted before the payment was built; the pool is untouched: %w", err)
 	}
 	ins, err := b.payer.TakeSmall(ctx, math.MaxUint64, withdrawMax)
 	if errors.Is(err, bwallet.ErrNoSpendable) {

@@ -1171,6 +1171,7 @@ func (s *postageState) retire(d, txid string) error {
 	for i := range r.Trees {
 		if r.Trees[i].Txid == txid {
 			r.Trees[i].Next = r.Trees[i].Count
+			r.close(txid)
 		}
 	}
 	return s.save()
