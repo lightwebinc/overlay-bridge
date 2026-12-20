@@ -169,8 +169,8 @@ func readState(t *testing.T, b *buyer) *postageState {
 	return &st
 }
 
-// A sheet whose stamps are not all used, or whose coin is too little to
-// pay for its reclaim, is not reclaimed.
+// A sheet whose stamps are not all used, whose last period has not ended,
+// or which is reclaimed already, is not reclaimable.
 func TestPostageReclaimable(t *testing.T) {
 	s := &postageState{path: filepath.Join(t.TempDir(), "state.json"), Doors: map[string]*doorRecord{}}
 	now := time.Now()
@@ -285,5 +285,91 @@ func TestPostageMintsAhead(t *testing.T) {
 	time.Sleep(300 * time.Millisecond)
 	if n := funded.Load(); n != 3 {
 		t.Fatalf("%d sheets minted, want 3", n)
+	}
+}
+
+// Stamps that hold too little to pay for their reclaim are left on the
+// chain and recorded as done, not tried again.
+func TestPostageReclaimTooLittle(t *testing.T) {
+	e := startPostageEdge(t, 0, newSeen)
+	e.auth.floor.Store(100) // a stamp of 100 sat cannot pay a fee of 100 and keep 100
+	var logs syncBuffer
+	leg := &reclaimLeg{}
+	var b *buyer
+	_, _, offset := startPostageBridge(t, e, []string{"tm_a"}, &logs, func(x *buyer) {
+		b = x
+		b.count = 1
+		b.submit, b.proof = leg.submit, leg.proof
+	})
+	eventually(t, "tm_a live", &logs, func() bool { return e.rcv.IsLive("consumer", tid("tm_a")) })
+	first := sheetOf(&logs, "tm_a")
+	offset.Add(int64(time.Hour + reclaimMargin + time.Minute))
+	eventually(t, "recorded as done", &logs, func() bool {
+		for _, r := range readState(t, b).Doors {
+			if slices.Contains(r.Reclaimed, first) {
+				return true
+			}
+		}
+		return false
+	})
+	if n := len(leg.all()); n != 0 {
+		t.Fatalf("%d reclaims sent for stamps that cannot pay for one", n)
+	}
+}
+
+// A reclaim that does not mine is never dropped: after reclaimTries it is
+// sent again every reclaimHold, the same transaction, and its record stays.
+func TestPostageReclaimNeverDropped(t *testing.T) {
+	e := startPostageEdge(t, 0, newSeen)
+	e.auth.floor.Store(5000)
+	var logs syncBuffer
+	leg := &reclaimLeg{}
+	var b *buyer
+	_, _, offset := startPostageBridge(t, e, []string{"tm_a"}, &logs, func(x *buyer) {
+		b = x
+		b.count = 1
+		b.submit, b.proof = leg.submit, leg.proof
+	})
+	eventually(t, "tm_a live", &logs, func() bool { return e.rcv.IsLive("consumer", tid("tm_a")) })
+	offset.Add(int64(time.Hour + reclaimMargin + time.Minute))
+	eventually(t, "a reclaim sent", &logs, func() bool { return len(leg.all()) == 1 })
+	txid := leg.all()[0].TxID().String()
+	for n := 2; n <= reclaimTries+2; n++ {
+		step := reclaimResend
+		if n > reclaimTries {
+			step = reclaimHold
+		}
+		offset.Add(int64(step + time.Minute))
+		eventually(t, "sent again", &logs, func() bool { return len(leg.all()) >= n })
+	}
+	for _, tx := range leg.all() {
+		if tx.TxID().String() != txid {
+			t.Fatalf("a second reclaim %s over the same stamps; want only %s", tx.TxID(), txid)
+		}
+	}
+	for _, r := range readState(t, b).Doors {
+		if r.Reclaim == nil || r.Reclaim.Tries < reclaimTries+2 {
+			t.Fatalf("the reclaim record is not kept: %+v", r.Reclaim)
+		}
+	}
+}
+
+// A state written before reclaims has no FreeAt: its used sheets are held
+// for a day from the load, not reclaimed at once.
+func TestPostageStateBeforeReclaims(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "state.json")
+	raw := `{"doors":{"d":{"trees":[{"txid":"used","count":1,"next":1},{"txid":"fresh","count":2,"next":0}]}}}`
+	if err := os.WriteFile(path, []byte(raw), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	s, err := loadPostageState(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := s.reclaimable("d", time.Now().Add(reclaimLegacyPeriod-time.Minute)); len(got) != 0 {
+		t.Fatalf("reclaimable at once: %v", got)
+	}
+	if got := s.reclaimable("d", time.Now().Add(reclaimLegacyPeriod+time.Minute)); len(got) != 1 || got[0].Txid != "used" {
+		t.Fatalf("reclaimable after a day: %v", got)
 	}
 }

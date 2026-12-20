@@ -114,7 +114,7 @@ stamp's least value and the period.
 | `-postage-chain` | none | the chain view a sheet's fate is asked of, for example `asset:http://node:8090` or `woc:main`. Required with `-postage-home` |
 | `-postage-headers` | the bridge's own header chain | the header source proofs are checked against |
 | `-postage-sheet` | `32` | stamps a sheet holds, from 1 to 1023 |
-| `-postage-ahead` | `-1` | once this many stamps or fewer are left, the next sheet is minted ahead, so it has mined before the last stamp is taken. `-1` is half a sheet; `0` mints a sheet only when one runs out, and topics held on stamps then wait for its block |
+| `-postage-ahead` | `-1` | once this many stamps or fewer are left, sheets are minted ahead until more than this many are ready, so the next has mined before the last stamp is taken. `-1` is half a sheet (1 for a sheet of 1, which keeps two ahead); `0` mints a sheet only when one runs out, and topics held on stamps then wait for its block |
 | `-postage-host-id` | the system's | this host's name for the home's lease: one that stays the same across restarts, for a container |
 
 A sheet is a funding transaction paid from the home's coin pool, its
@@ -132,12 +132,13 @@ it waits for its block, purchases go on from the current sheet.
 
 A stamp is coin the home keeps: the carrier that uses it is never mined.
 Once every stamp of a sheet is used and the period of the last has ended,
-with 10 minutes to spare, one transaction takes the coin of the door's used
+with 30 minutes to spare, one transaction takes the coin of the door's used
 stamps back to the fund address, less its fee, and once it has mined the
 coin is in the pool again. The home records the reclaim before it is sent:
-one not mined is sent again every 10 minutes, and given up after six tries
-with `POSTAGE: cannot reclaim the coin of used stamps`, its sheets tried
-again an hour later.
+one not mined is sent again every 10 minutes, and after six tries every
+hour, with `POSTAGE: the reclaim of used stamps has not mined`; it is never
+dropped. Stamps that hold too little to pay for their reclaim are left on
+the chain.
 
 A sheet the edge refuses is retired, and the next topic is bought from a
 new sheet; its unused stamps are reclaimed like used ones. A sheet the edge cannot

@@ -90,11 +90,17 @@ const (
 	// mined waits before it is sent again, reclaimTries how often it is
 	// sent before it is given up, and reclaimHold how long after that the
 	// sheets are tried again.
-	reclaimEvery  = time.Minute
-	reclaimMargin = 10 * time.Minute
+	reclaimEvery = time.Minute
+	// The door starts a stamp's period when it takes the carrier, which a
+	// sheet handed over again (up to sheetRetryMax apart) can put after the
+	// purchase: the margin covers that.
+	reclaimMargin = 3 * sheetRetryMax
 	reclaimResend = 10 * time.Minute
 	reclaimTries  = 6
 	reclaimHold   = time.Hour
+	// reclaimLegacyPeriod is the period taken for the sheets of a state
+	// written before reclaims, which did not record when they were used.
+	reclaimLegacyPeriod = 24 * time.Hour
 	// reclaimInputs is the most stamps one reclaim spends.
 	reclaimInputs = 1000
 )
@@ -157,10 +163,10 @@ type buyer struct {
 	count    int
 	// ahead is producer.Trees.Ahead: the stamps left when the next sheet
 	// is minted ahead.
-	ahead uint32
-	payer *producer.Payer
-	state    *postageState
-	unlock   func()
+	ahead  uint32
+	payer  *producer.Payer
+	state  *postageState
+	unlock func()
 
 	// fund, when set, pays for a sheet in place of the pool: tests hand
 	// over a mined sheet locked with lock.
@@ -1056,6 +1062,18 @@ func loadPostageState(path string) (*postageState, error) {
 	}
 	if s.Doors == nil {
 		s.Doors = map[string]*doorRecord{}
+	}
+	// A state written before reclaims has no FreeAt: a sheet with stamps
+	// used is taken as used until now and a period of reclaimLegacyPeriod.
+	for _, r := range s.Doors {
+		for _, t := range r.Trees {
+			if _, ok := r.FreeAt[t.Txid]; !ok && t.Next > 0 && !slices.Contains(r.Reclaimed, t.Txid) {
+				if r.FreeAt == nil {
+					r.FreeAt = map[string]int64{}
+				}
+				r.FreeAt[t.Txid] = time.Now().Add(reclaimLegacyPeriod).Unix()
+			}
+		}
 	}
 	return s, nil
 }

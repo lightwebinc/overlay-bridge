@@ -24,8 +24,14 @@ import (
 // The reclaim is recorded before it is first sent, and asked about once a
 // minute until it has mined, so a stop at any point loses nothing: the next
 // start finds the record and goes on. A reclaim that has not mined is sent
-// again every reclaimResend, and after reclaimTries it is given up, logged,
-// and its sheets are tried again after reclaimHold.
+// again every reclaimResend, and after reclaimTries every reclaimHold, with
+// a warning. It is never given up: a reclaim dropped and then mined late
+// would leave its coin out of the pool, and a new one over the same stamps
+// could never mine. A sheet whose stamps hold too little to pay for their
+// reclaim is recorded as done.
+
+// errTooLittle is a reclaim whose stamps cannot pay its fee.
+var errTooLittle = errors.New("too little to pay for the reclaim")
 
 // reclaimAll looks after the coin of used stamps for every door, at most
 // once every reclaimEvery.
@@ -67,6 +73,14 @@ func (b *buyer) reclaimKey(ctx context.Context, key string, now time.Time) {
 		return
 	}
 	tx, ids, swept, err := b.reclaimTx(ctx, params, sheets)
+	if errors.Is(err, errTooLittle) {
+		if err := b.state.markReclaimed(key, ids); err != nil {
+			b.reclaimFailed(key, now, "the postage state", err)
+			return
+		}
+		b.log.Info("postage: used stamps left on the chain: they hold too little to pay for their reclaim", "sheets", len(ids), "err", err)
+		return
+	}
 	if err != nil {
 		b.reclaimFailed(key, now, "the reclaim of used stamps", err)
 		return
@@ -120,7 +134,7 @@ func (b *buyer) reclaimTx(ctx context.Context, params carrier.Params, sheets []f
 			}
 		}
 		if in < fee+dust {
-			return nil, 0, fmt.Errorf("the stamps hold %d sat, too little to pay a fee of %d", in, fee)
+			return nil, 0, fmt.Errorf("the stamps hold %d sat, a fee of %d: %w", in, fee, errTooLittle)
 		}
 		tx.AddOutput(&transaction.TransactionOutput{Satoshis: in - fee, LockingScript: to})
 		return tx, in - fee, tx.Sign()
@@ -129,7 +143,7 @@ func (b *buyer) reclaimTx(ctx context.Context, params carrier.Params, sheets []f
 	for range 6 {
 		tx, back, err := build(fee)
 		if err != nil {
-			return nil, nil, 0, err
+			return nil, ids, 0, err
 		}
 		need, err := b.payer.Fees.For(tx.Size())
 		if err != nil {
@@ -164,8 +178,7 @@ func (b *buyer) sendReclaim(ctx context.Context, key string, tx *transaction.Tra
 func (b *buyer) settleReclaim(ctx context.Context, key string, r reclaimRecord, now time.Time) {
 	tx, err := transaction.NewTransactionFromHex(r.Raw)
 	if err != nil {
-		_ = b.state.endReclaim(key, false)
-		b.reclaimFailed(key, now, "a recorded reclaim", err)
+		b.reclaimStuck(key, r, now, "a recorded reclaim", err)
 		return
 	}
 	txid := tx.TxID().String()
@@ -182,30 +195,42 @@ func (b *buyer) settleReclaim(ctx context.Context, key string, r reclaimRecord, 
 		b.log.Info("postage: the coin of used stamps is back in the pool", "txid", txid, "sheets", len(r.Sheets), "sats", r.Sats, "height", height)
 		return
 	}
-	if now.Sub(time.Unix(r.Sent, 0)) < reclaimResend {
+	wait := reclaimResend
+	if r.Tries >= reclaimTries {
+		wait = reclaimHold
+	}
+	if now.Sub(time.Unix(r.Sent, 0)) < wait {
 		return
 	}
 	if r.Tries >= reclaimTries {
-		_ = b.state.endReclaim(key, false)
-		b.reclaimFailed(key, now, "the reclaim of used stamps "+txid+", which never mined", fmt.Errorf("sent %d times; last answer: %v", r.Tries, err))
-		return
+		b.log.Warn("POSTAGE: the reclaim of used stamps has not mined; sent again every hour",
+			"txid", txid, "tries", r.Tries, "last_answer", err,
+			"consequence", "the coin stays on the chain under this home's key until it mines")
 	}
 	// Sent again with its sheets as the ancestry the leg asks for.
 	for _, in := range tx.Inputs {
 		s := b.state.tree(in.SourceTXID.String())
 		if s == nil {
-			_ = b.state.endReclaim(key, false)
-			b.reclaimFailed(key, now, "a recorded reclaim", fmt.Errorf("sheet %s is not recorded", in.SourceTXID))
+			b.reclaimStuck(key, r, now, "a recorded reclaim", fmt.Errorf("sheet %s is not recorded", in.SourceTXID))
 			return
 		}
 		src, err := funding.Rebuild(s.RawHex, s.BumpHex, s.BeefHex)
 		if err != nil {
-			b.reclaimFailed(key, now, "a recorded reclaim", err)
+			b.reclaimStuck(key, r, now, "a recorded reclaim", err)
 			return
 		}
 		in.SourceTransaction = src
 	}
 	b.sendReclaim(ctx, key, tx, r, now)
+}
+
+// reclaimStuck logs a recorded reclaim that cannot be sent again, and
+// keeps its record, asked about again after reclaimHold.
+func (b *buyer) reclaimStuck(key string, r reclaimRecord, now time.Time, what string, err error) {
+	r.Sent, r.Tries = now.Add(reclaimHold-reclaimResend).Unix(), max(r.Tries, reclaimTries)
+	_ = b.state.updateReclaim(key, r)
+	b.log.Warn("POSTAGE: cannot send the reclaim of used stamps again", "what", what, "err", err,
+		"consequence", "the reclaim is kept and asked about again in an hour")
 }
 
 // reclaimFailed logs a reclaim that cannot go on, and holds the door's
@@ -274,6 +299,18 @@ func (s *postageState) updateReclaim(d string, rec reclaimRecord) error {
 		return errors.New("no reclaim recorded")
 	}
 	*r.Reclaim = rec
+	return s.save()
+}
+
+// markReclaimed records sheets as done without a reclaim.
+func (s *postageState) markReclaimed(d string, ids []string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	r := s.door(d)
+	r.Reclaimed = append(r.Reclaimed, ids...)
+	for _, id := range ids {
+		delete(r.FreeAt, id)
+	}
 	return s.save()
 }
 
