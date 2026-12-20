@@ -1076,7 +1076,10 @@ func (s *postageState) recordBought(id interest.TopicID, at, end time.Time, shee
 // The rest, and records with no end, are dropped from the state. A
 // purchase whose period ended is not restored: the edge may serve the
 // topic in a free slot of the quota by now, and a timed renewal would buy
-// a stamp it does not need; if it asks for one, it is bought then.
+// a stamp it does not need; if it asks for one, it is bought then. The end
+// is on this bridge's clock: skew with the edge, or an edge that restarted
+// without its grants file, is caught by the edge's own answers
+// (ProofEnding, ProofRequired), at the cost of at most one stamp.
 func (s *postageState) boughtLive(now time.Time) map[interest.TopicID]boughtRecord {
 	s.mu.Lock()
 	defer s.mu.Unlock()

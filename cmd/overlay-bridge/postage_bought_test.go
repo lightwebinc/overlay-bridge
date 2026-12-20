@@ -34,14 +34,23 @@ func TestPostageRestartRenewsOnItsOwnClock(t *testing.T) {
 	fresh[0], ended[0], legacy[0] = 1, 2, 3
 	bought := time.Now().Add(-100 * time.Second)
 	b := open()
-	if err := b.state.recordBought(ended, time.Now().Add(-3*time.Minute), time.Now().Add(-time.Minute), "sheet-b"); err != nil {
+	if err := b.state.recordBought(ended, time.Now().Add(-5*time.Minute), time.Now().Add(-200*time.Second), "sheet-b"); err != nil {
 		t.Fatal(err)
 	}
-	b.state.mu.Lock()
-	b.state.Bought[hex.EncodeToString(legacy[:])] = boughtRecord{At: bought.Unix(), Sheet: "sheet-c"}
-	b.state.mu.Unlock()
 	if err := b.state.recordBought(fresh, bought, bought.Add(2*time.Minute), "sheet-a"); err != nil {
 		t.Fatal(err)
+	}
+	// Recording drops a purchase whose period has ended.
+	b.state.mu.Lock()
+	_, kept := b.state.Bought[hex.EncodeToString(ended[:])]
+	b.state.Bought[hex.EncodeToString(legacy[:])] = boughtRecord{At: bought.Unix(), Sheet: "sheet-c"}
+	err := b.state.save()
+	b.state.mu.Unlock()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if kept {
+		t.Fatal("recording a purchase kept one whose period had ended")
 	}
 	b.unlock()
 
