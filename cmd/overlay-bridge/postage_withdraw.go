@@ -7,6 +7,10 @@ import (
 	"io"
 	"log/slog"
 	"math"
+	"net"
+	"os"
+	"path/filepath"
+	"slices"
 	"strings"
 
 	"github.com/bsv-blockchain/go-sdk/script"
@@ -15,6 +19,7 @@ import (
 
 	"github.com/lightwebinc/bcommon/bwallet"
 	"github.com/lightwebinc/bcommon/mint"
+	"github.com/lightwebinc/bcommon/producer"
 )
 
 // The postage home's coin pool is emptied by a run of its own: the bridge
@@ -23,9 +28,14 @@ import (
 // already minted are not coin: they come back to the pool by the bridge's
 // reclaim once their periods have ended, and a later withdrawal takes them.
 //
-// A payment that reached the network is never given back to the pool, even
-// when its block does not come within the wait: it may still mine, and a
-// coin handed out again would be spent twice. Its txid is printed.
+// A payment that may have reached the network is never given back to the
+// pool: it may still mine, and a coin handed out again would be spent
+// twice. That is every payment the leg did not answer with an error: one
+// it took, and one whose answer never came (the run interrupted, the
+// request timed out). Its txid is printed, with the coins' parents, which
+// -postage-import credits again should it never mine. A payment the leg
+// answered with an error, or the network refused while it was waited for,
+// gives its coins back.
 
 // withdrawMax is the most coins one withdrawal spends.
 const withdrawMax = 1000
@@ -44,6 +54,9 @@ func checkPostageWithdraw(c config) error {
 		return errors.New("-postage-withdraw needs -postage-settle: the leg the payment is mined through")
 	case strings.TrimSpace(c.postageChain) == "":
 		return errors.New("-postage-withdraw needs -postage-chain: the chain view the payment's block is asked of")
+	}
+	if _, err := os.Stat(filepath.Join(c.postageHome, "identity.json")); err != nil {
+		return fmt.Errorf("-postage-withdraw: %s is not a postage home (%w)", c.postageHome, err)
 	}
 	if _, err := script.NewAddressFromString(strings.TrimSpace(c.postageWithdraw)); err != nil {
 		return fmt.Errorf("-postage-withdraw %q: want an address: %w", c.postageWithdraw, err)
@@ -88,16 +101,49 @@ func (b *buyer) withdraw(ctx context.Context, addr string, out io.Writer) error 
 	}
 	txid := tx.TxID().String()
 	if err := b.submit(ctx, tx); err != nil {
+		if unanswered(ctx, err) {
+			return fmt.Errorf("withdrawal %s: no answer from the leg (%w): it may have reached the network and may still mine, so its coins stay out of the pool; should it never mine, credit them again with -postage-import of each of %s", txid, err, parents(ins))
+		}
 		b.payer.GiveBack()
-		return fmt.Errorf("the payment was not taken (its coins are back in the pool): %w", err)
+		return fmt.Errorf("withdrawal %s was refused (its coins are back in the pool): %w", txid, err)
 	}
 	_, _ = fmt.Fprintf(out, "paid %d coin(s), %d sat to %s, less the fee: txid %s; waiting for its block\n", len(ins), paid, addr, txid)
 	_, height, err := b.await(ctx, "withdrawal", tx)
+	if errors.Is(err, producer.ErrRefused) {
+		// It never mines: a coin another transaction spent is out of the
+		// pool already (Await), the rest come back.
+		b.payer.GiveBack()
+		return fmt.Errorf("withdrawal %s was refused by the network (its unspent coins are back in the pool): %w", txid, err)
+	}
 	if err != nil {
-		return fmt.Errorf("withdrawal %s: %w (it reached the network and its coins are out of the pool: it may still mine)", txid, err)
+		return fmt.Errorf("withdrawal %s: %w (it reached the network and its coins are out of the pool: it may still mine; should it never mine, credit them again with -postage-import of each of %s)", txid, err, parents(ins))
 	}
 	_, _ = fmt.Fprintf(out, "mined at height %d; pool %d output(s), %d sat\n", height, b.e.Pool.Count(), b.e.Pool.Balance())
+	if n := b.e.Pool.Count(); n > 0 {
+		_, _ = fmt.Fprintf(out, "%d coin(s) remain in the pool (unproven, or past the %d a payment spends): run the withdrawal again once they can be spent\n", n, withdrawMax)
+	}
 	return nil
+}
+
+// unanswered reports whether a submit failed without an answer from the
+// leg: the run was interrupted, or the request timed out.
+func unanswered(ctx context.Context, err error) bool {
+	if ctx.Err() != nil || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		return true
+	}
+	var ne net.Error
+	return errors.As(err, &ne) && ne.Timeout()
+}
+
+// parents are the txids of the transactions ins spend from.
+func parents(ins []mint.Input) string {
+	var ids []string
+	for _, i := range ins {
+		if id := i.Tx.TxID().String(); !slices.Contains(ids, id) {
+			ids = append(ids, id)
+		}
+	}
+	return strings.Join(ids, ", ")
 }
 
 // withdrawTx spends ins whole to one output, the fee taken from it. It

@@ -4,7 +4,9 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"log/slog"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -19,6 +21,7 @@ import (
 	"github.com/lightwebinc/bcommon/bwallet"
 	"github.com/lightwebinc/bcommon/funding"
 	"github.com/lightwebinc/bcommon/goldentest"
+	"github.com/lightwebinc/bcommon/producer"
 )
 
 // withdrawBuyer is a postage home whose pool holds proven coins of sats.
@@ -111,7 +114,7 @@ func TestPostageWithdrawFailures(t *testing.T) {
 
 	b := withdrawBuyer(t, 3000, 4000)
 	b.submit = func(context.Context, *transaction.Transaction) error { return errors.New("leg down") }
-	if err := b.withdraw(context.Background(), addr, &bytes.Buffer{}); err == nil || !strings.Contains(err.Error(), "back in the pool") {
+	if err := b.withdraw(context.Background(), addr, &bytes.Buffer{}); err == nil || !strings.Contains(err.Error(), "refused (its coins are back in the pool)") {
 		t.Fatalf("refused: %v", err)
 	}
 	if b.e.Pool.Count() != 2 || b.e.Pool.Balance() != 7000 {
@@ -130,6 +133,38 @@ func TestPostageWithdrawFailures(t *testing.T) {
 		t.Fatalf("a payment on the network gave %d coin(s) back to the pool", b2.e.Pool.Count())
 	}
 
+	// No answer from the leg (the request timed out): the payment may be
+	// on the network, so its coins stay out, and the txid and the parents
+	// to import again are said.
+	b4 := withdrawBuyer(t, 3000, 4000)
+	var posted *transaction.Transaction
+	b4.submit = func(_ context.Context, tx *transaction.Transaction) error {
+		posted = tx
+		return fmt.Errorf("publish: arcade: %w", context.DeadlineExceeded)
+	}
+	err := b4.withdraw(context.Background(), addr, &bytes.Buffer{})
+	if err == nil || !strings.Contains(err.Error(), posted.TxID().String()) || !strings.Contains(err.Error(), "-postage-import") ||
+		!strings.Contains(err.Error(), posted.Inputs[0].SourceTXID.String()) {
+		t.Fatalf("unanswered: %v", err)
+	}
+	if b4.e.Pool.Count() != 0 {
+		t.Fatalf("an unanswered payment gave %d coin(s) back to the pool", b4.e.Pool.Count())
+	}
+
+	// Refused by the network while its block was waited for: it never
+	// mines, so its coins come back.
+	b5 := withdrawBuyer(t, 3000, 4000)
+	b5.submit = func(context.Context, *transaction.Transaction) error { return nil }
+	b5.await = func(context.Context, string, *transaction.Transaction) (*transaction.MerklePath, uint32, error) {
+		return nil, 0, fmt.Errorf("withdrawal: %w", producer.ErrRefused)
+	}
+	if err := b5.withdraw(context.Background(), addr, &bytes.Buffer{}); err == nil || !strings.Contains(err.Error(), "refused by the network") {
+		t.Fatalf("refused while waited for: %v", err)
+	}
+	if b5.e.Pool.Count() != 2 {
+		t.Fatalf("a refused payment left %d coin(s) in the pool, want 2", b5.e.Pool.Count())
+	}
+
 	b3 := withdrawBuyer(t)
 	if err := b3.withdraw(context.Background(), addr, &bytes.Buffer{}); err == nil || !strings.Contains(err.Error(), "no proven coin") {
 		t.Fatalf("empty pool: %v", err)
@@ -138,16 +173,31 @@ func TestPostageWithdrawFailures(t *testing.T) {
 
 func TestPostageWithdrawFlags(t *testing.T) {
 	addr, _ := testAddress(t)
-	ok := config{postageHome: "/h", postageSettle: "arc:x", postageChain: "woc:test", postageWithdraw: addr}
+	home := filepath.Join(t.TempDir(), "home")
+	if _, _, unlock, _, err := openPostageHome(home, ""); err != nil {
+		t.Fatal(err)
+	} else {
+		unlock()
+	}
+	ok := config{postageHome: home, postageSettle: "arc:x", postageChain: "woc:test", postageWithdraw: addr}
 	if err := checkPostageWithdraw(ok); err != nil {
 		t.Fatal(err)
 	}
+	// A home that does not exist is refused, not made.
+	missing := filepath.Join(t.TempDir(), "typo")
+	if err := checkPostageWithdraw(config{postageHome: missing, postageSettle: "arc:x", postageChain: "woc:test", postageWithdraw: addr}); err == nil ||
+		!strings.Contains(err.Error(), "not a postage home") {
+		t.Fatalf("missing home: %v", err)
+	}
+	if _, err := os.Stat(missing); err == nil {
+		t.Fatal("the check made the home")
+	}
 	for want, c := range map[string]config{
 		"needs -postage-home":   {postageSettle: "arc:x", postageChain: "woc:test", postageWithdraw: addr},
-		"needs -postage-settle": {postageHome: "/h", postageChain: "woc:test", postageWithdraw: addr},
-		"needs -postage-chain":  {postageHome: "/h", postageSettle: "arc:x", postageWithdraw: addr},
-		"exclusive":             {postageHome: "/h", postageSettle: "arc:x", postageChain: "woc:test", postageWithdraw: addr, postageImport: "coinbase"},
-		"want an address":       {postageHome: "/h", postageSettle: "arc:x", postageChain: "woc:test", postageWithdraw: "nonsense"},
+		"needs -postage-settle": {postageHome: home, postageChain: "woc:test", postageWithdraw: addr},
+		"needs -postage-chain":  {postageHome: home, postageSettle: "arc:x", postageWithdraw: addr},
+		"exclusive":             {postageHome: home, postageSettle: "arc:x", postageChain: "woc:test", postageWithdraw: addr, postageImport: "coinbase"},
+		"want an address":       {postageHome: home, postageSettle: "arc:x", postageChain: "woc:test", postageWithdraw: "nonsense"},
 	} {
 		if err := checkPostageWithdraw(c); err == nil || !strings.Contains(err.Error(), want) {
 			t.Errorf("%s: %v", want, err)
