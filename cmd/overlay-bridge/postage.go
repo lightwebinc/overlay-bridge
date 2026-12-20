@@ -78,6 +78,31 @@ const (
 	// proofWait bounds the wait for a new sheet to mine. A sheet that has
 	// not mined by then is settled from its record by the next attempt.
 	proofWait = time.Hour
+	// aheadHalf is -postage-ahead's default: the next sheet is minted ahead
+	// once half a sheet is left.
+	aheadHalf = -1
+	// mintingWait is how long a step waits to learn whether a sheet minted
+	// ahead is still on its way to a block.
+	mintingWait = 20 * time.Millisecond
+	// reclaimEvery is how often the coin of used stamps is looked after;
+	// reclaimMargin is how long after the last stamp's period a sheet's
+	// coin is taken back; reclaimResend is how long a reclaim that has not
+	// mined waits before it is sent again, reclaimTries how often it is
+	// sent before it is given up, and reclaimHold how long after that the
+	// sheets are tried again.
+	reclaimEvery = time.Minute
+	// The door starts a stamp's period when it takes the carrier, which a
+	// sheet handed over again (up to sheetRetryMax apart) can put after the
+	// purchase: the margin covers that.
+	reclaimMargin = 3 * sheetRetryMax
+	reclaimResend = 10 * time.Minute
+	reclaimTries  = 6
+	reclaimHold   = time.Hour
+	// reclaimLegacyPeriod is the period taken for the sheets of a state
+	// written before reclaims, which did not record when they were used.
+	reclaimLegacyPeriod = 24 * time.Hour
+	// reclaimInputs is the most stamps one reclaim spends.
+	reclaimInputs = 1000
 )
 
 // postageFlags reports whether any postage flag other than -postage-sheet's
@@ -93,6 +118,9 @@ func (c config) postageFlags() []string {
 	}
 	if c.postageSheet != 0 && c.postageSheet != defaultSheet {
 		set = append(set, "-postage-sheet")
+	}
+	if c.postageAhead > 0 {
+		set = append(set, "-postage-ahead")
 	}
 	return set
 }
@@ -119,6 +147,8 @@ func checkPostage(c config, ups int) error {
 		return errors.New("-postage-home needs -postage-chain (for example asset:http://node:8090 or woc:main): the chain view a sheet's fate is asked of")
 	case c.postageSheet < 1 || c.postageSheet > mint.MaxFundingOutputs:
 		return fmt.Errorf("-postage-sheet %d: from 1 to %d stamps a sheet", c.postageSheet, mint.MaxFundingOutputs)
+	case c.postageAhead < aheadHalf || c.postageAhead > mint.MaxFundingOutputs:
+		return fmt.Errorf("-postage-ahead %d: from 0 to %d stamps, or -1 for half a sheet", c.postageAhead, mint.MaxFundingOutputs)
 	}
 	return nil
 }
@@ -131,9 +161,12 @@ type buyer struct {
 	priv     *ec.PrivateKey
 	identity [33]byte
 	count    int
-	payer    *producer.Payer
-	state    *postageState
-	unlock   func()
+	// ahead is producer.Trees.Ahead: the stamps left when the next sheet
+	// is minted ahead.
+	ahead  uint32
+	payer  *producer.Payer
+	state  *postageState
+	unlock func()
 
 	// fund, when set, pays for a sheet in place of the pool: tests hand
 	// over a mined sheet locked with lock.
@@ -147,6 +180,10 @@ type buyer struct {
 	// retryMin and retryMax bound the wait before a sheet is handed over
 	// again.
 	retryMin, retryMax time.Duration
+	// submit and proof are the settlement leg and the chain view a reclaim
+	// is sent to and asked about: the Payer's, unless a test sets them.
+	submit func(ctx context.Context, tx *transaction.Transaction) error
+	proof  func(ctx context.Context, txid string) (*transaction.MerklePath, uint32, error)
 
 	mu        sync.Mutex
 	bought    map[interest.TopicID]*purchase
@@ -155,6 +192,7 @@ type buyer struct {
 	handing   *sheetInfo            // the sheet handed over, until the edge answers
 	stamps    uint64                // stamps spent on topics
 	sheets    uint64                // sheets handed to the edge
+	reclaimed uint64                // sheets whose coin is back in the pool
 
 	// The rest belongs to the goroutine that runs step.
 	trees      map[string]*producer.Trees // by sheetKey
@@ -176,6 +214,11 @@ type buyer struct {
 	// another coin on every step.
 	buyAfter   time.Time
 	buyBackoff time.Duration
+	// reclaimAt is when the coin of used stamps is next looked after, and
+	// reclaimHeld when each key's sheets are tried again after a reclaim
+	// was given up.
+	reclaimAt   time.Time
+	reclaimHeld map[string]time.Time
 }
 
 type purchase struct {
@@ -246,11 +289,16 @@ func newBuyer(c config, tracker chaintracker.ChainTracker, log *slog.Logger) (*b
 	e.Originator = postageOriginator
 	e.Mainnet = postageMainnet(c)
 	sg := e.Signer()
+	ahead := c.postageAhead
+	if ahead < 0 {
+		ahead = max(c.postageSheet/2, 1)
+	}
 	b := &buyer{
-		log: log, e: e, sg: sg, priv: priv, count: c.postageSheet, state: st, unlock: unlock,
+		log: log, e: e, sg: sg, priv: priv, count: c.postageSheet, ahead: uint32(ahead), state: st, unlock: unlock, //nolint:gosec // checked: at most 1023
 		every: time.Second, gap: buyGap, now: time.Now, retryMin: sheetRetryMin, retryMax: sheetRetryMax, settle: 5 * time.Second,
 		bought: map[interest.TopicID]*purchase{}, sheetInfo: map[string]*sheetInfo{},
 		trees: map[string]*producer.Trees{}, recovered: map[string]time.Time{}, recoverOK: map[string]bool{},
+		reclaimHeld: map[string]time.Time{},
 	}
 	copy(b.identity[:], priv.PubKey().Compressed())
 	kept := &producer.Kept{Load: func(txid string) (*transaction.Transaction, error) {
@@ -271,13 +319,15 @@ func newBuyer(c config, tracker chaintracker.ChainTracker, log *slog.Logger) (*b
 			return h
 		},
 	}
+	b.submit = func(ctx context.Context, tx *transaction.Transaction) error { return settler.Submit(ctx, tx) }
+	b.proof = chain.Proof
 	addr, _ := e.FundAddress(e.Mainnet)
 	if created {
 		log.Info("postage: created the postage home", "home", c.postageHome)
 	}
 	log.Info("postage is ON: topics past the interest quota are bought with stamps",
 		"home", c.postageHome, "identity", sg.IdentityHex(), "fund_address", addr,
-		"pool_sats", e.Pool.Balance(), "pool_coins", e.Pool.Count(), "stamps_a_sheet", c.postageSheet)
+		"pool_sats", e.Pool.Balance(), "pool_coins", e.Pool.Count(), "stamps_a_sheet", c.postageSheet, "mint_ahead_at", ahead)
 	return b, nil
 }
 
@@ -376,6 +426,7 @@ func (b *buyer) run(ctx context.Context, a *announcer) {
 		case <-t.C:
 		}
 		b.step(ctx, a)
+		b.reclaimAll(ctx)
 	}
 }
 
@@ -639,9 +690,9 @@ func (b *buyer) handOver(a *announcer, now time.Time) {
 	}
 }
 
-// retire stops using a sheet the edge refused. Its unused stamps are left
-// as they are on the chain, swept with the rest; the record says it has none
-// left, so the next stamp comes from a new sheet. Called with b.mu held.
+// retire stops using a sheet the edge refused. The record says it has no
+// stamp left, so the next stamp comes from a new sheet, and its coin is
+// reclaimed with the used stamps'. Called with b.mu held.
 func (b *buyer) retire(s *sheetInfo, st interest.Status) {
 	s.retired = true
 	if err := b.state.retire(s.key, s.txid); err != nil {
@@ -708,7 +759,7 @@ func (b *buyer) treesFor(doorKey [33]byte, sats uint64) (*producer.Trees, carrie
 	}
 	tr := &producer.Trees{
 		Payer: b.payer, State: doorState{b.state, key}, Identity: b.sg.IdentityHex(),
-		Count: b.count, Sats: sats, Funder: "pool",
+		Count: b.count, Sats: sats, Funder: "pool", Ahead: b.ahead,
 		Lock: func(ctx context.Context) (*script.Script, error) {
 			return carrier.FundingLock(ctx, b.sg, b.sg.Originator, params)
 		},
@@ -760,9 +811,19 @@ func (b *buyer) recoverAll(ctx context.Context) {
 // off a new one, which would spend coin on a second sheet while the first
 // may still mine. A sheet found mined and held for a switch holds off
 // nothing.
+//
+// A sheet minted ahead is recorded as pending from the moment it is signed
+// until it is used. While it is on its way to a block it is the Trees'
+// own: asked about, it would hold the Trees for as long as the block takes
+// and every purchase with it, though the current sheet still has stamps.
+// So nothing is recovered while a sheet is minted ahead; once it is held,
+// its record is answered at once.
 func (b *buyer) recover(ctx context.Context, key string, tr *producer.Trees) bool {
 	pend := b.state.pending(key)
 	if len(pend) == 0 {
+		return true
+	}
+	if minting(ctx, tr) {
 		return true
 	}
 	if at, ok := b.recovered[key]; ok && time.Since(at) < time.Minute {
@@ -796,6 +857,18 @@ func (b *buyer) recover(ctx context.Context, key string, tr *producer.Trees) boo
 	}
 	b.recoverOK[key] = settled
 	return settled
+}
+
+// minting reports whether tr is minting a sheet ahead: whether its mints
+// in flight are still in flight after a short wait, which also takes in
+// those that are done (their change into the pool, their sheet held).
+func minting(ctx context.Context, tr *producer.Trees) bool {
+	wctx, cancel := context.WithTimeout(ctx, mintingWait)
+	defer cancel()
+	// Wait returns its context's own error, as it is, only when that ends
+	// the wait with mints still in flight; a mint that failed is another
+	// error, whatever it wraps.
+	return tr.Wait(wctx) == context.DeadlineExceeded //nolint:errorlint // the value itself, see above
 }
 
 // sheetForms are a mined sheet's encodings as Atomic BEEF: the one go-sdk
@@ -870,7 +943,7 @@ func (b *buyer) buy(ctx context.Context, a *announcer, up interest.UpstreamInfo,
 	}
 	// The stamp is claimed before anything leaves: a stamp used twice is
 	// refused at the door, and a stamp skipped costs only its face value.
-	if err := b.state.advance(s.key, txid, vout+1); err != nil {
+	if err := b.state.advance(s.key, txid, vout+1, b.now().Add(time.Duration(t.Period)*time.Second)); err != nil {
 		b.fail("the postage state", err)
 		return false
 	}
@@ -920,15 +993,16 @@ func (b *buyer) fail(what string, err error) {
 }
 
 var descInterestPostage = prometheus.NewDesc("overlay_bridge_interest_postage_total",
-	"Internet Postage spent on topic interest: stamp (a topic bought, or its period renewed, with one stamp), sheet (a sheet of stamps handed to the edge).",
+	"Internet Postage spent on topic interest: stamp (a topic bought, or its period renewed, with one stamp), sheet (a sheet of stamps handed to the edge), reclaimed (a sheet whose used stamps' coin is back in the pool).",
 	[]string{"event"}, nil)
 
 func (b *buyer) collect(ch chan<- prometheus.Metric) {
 	b.mu.Lock()
-	stamps, sheets := b.stamps, b.sheets
+	stamps, sheets, reclaimed := b.stamps, b.sheets, b.reclaimed
 	b.mu.Unlock()
 	counter(ch, descInterestPostage, stamps, "stamp")
 	counter(ch, descInterestPostage, sheets, "sheet")
+	counter(ch, descInterestPostage, reclaimed, "reclaimed")
 }
 
 // postageState is the home's record of its sheets, by door: the current
@@ -946,6 +1020,24 @@ type doorRecord struct {
 	Current *funding.Tree  `json:"current,omitempty"`
 	Trees   []funding.Tree `json:"trees,omitempty"`
 	Pending []pendingTree  `json:"pending,omitempty"`
+	// FreeAt is, for each sheet, when the period of the last stamp used
+	// from it ends (Unix seconds). A sheet whose stamps are all used has
+	// its coin taken back once that time and reclaimMargin are past.
+	FreeAt map[string]int64 `json:"free_at,omitempty"`
+	// Reclaim is the transaction taking the coin of used stamps back,
+	// sent and not yet seen mined; Reclaimed are the sheets whose coin is
+	// back in the pool.
+	Reclaim   *reclaimRecord `json:"reclaim,omitempty"`
+	Reclaimed []string       `json:"reclaimed,omitempty"`
+}
+
+// reclaimRecord is a reclaim, recorded before it is first sent.
+type reclaimRecord struct {
+	Raw    string   `json:"raw"`
+	Sheets []string `json:"sheets"`
+	Sats   uint64   `json:"sats"`
+	Sent   int64    `json:"sent,omitempty"` // when it was last sent, Unix seconds
+	Tries  int      `json:"tries,omitempty"`
 }
 
 // pendingTree is a sheet producer.Trees signed for the coin, recorded
@@ -970,6 +1062,18 @@ func loadPostageState(path string) (*postageState, error) {
 	}
 	if s.Doors == nil {
 		s.Doors = map[string]*doorRecord{}
+	}
+	// A state written before reclaims has no FreeAt: a sheet with stamps
+	// used is taken as used until now and a period of reclaimLegacyPeriod.
+	for _, r := range s.Doors {
+		for _, t := range r.Trees {
+			if _, ok := r.FreeAt[t.Txid]; !ok && t.Next > 0 && !slices.Contains(r.Reclaimed, t.Txid) {
+				if r.FreeAt == nil {
+					r.FreeAt = map[string]int64{}
+				}
+				r.FreeAt[t.Txid] = time.Now().Add(reclaimLegacyPeriod).Unix()
+			}
+		}
 	}
 	return s, nil
 }
@@ -1112,8 +1216,9 @@ func (s *postageState) displaced(d, txid string) error {
 	return s.save()
 }
 
-// advance records that the stamps of the current sheet below next are used.
-func (s *postageState) advance(d, txid string, next uint32) error {
+// advance records that the stamps of the current sheet below next are used,
+// the last until freeAt, the end of its period.
+func (s *postageState) advance(d, txid string, next uint32, freeAt time.Time) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	r := s.door(d)
@@ -1123,6 +1228,10 @@ func (s *postageState) advance(d, txid string, next uint32) error {
 	if next > r.Current.Next {
 		r.Current.Next = next
 	}
+	if r.FreeAt == nil {
+		r.FreeAt = map[string]int64{}
+	}
+	r.FreeAt[txid] = max(r.FreeAt[txid], freeAt.Unix())
 	r.Trees = producer.Index(r.Trees, r.Current)
 	return s.save()
 }
