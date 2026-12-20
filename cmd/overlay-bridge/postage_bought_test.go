@@ -1,6 +1,7 @@
 package main
 
 import (
+	"encoding/hex"
 	"log/slog"
 	"path/filepath"
 	"testing"
@@ -13,7 +14,10 @@ import (
 // A purchase is kept in the home's state, so a bridge started again on the
 // home renews a topic at 9/10 of its period, as the run that bought it
 // would have, and not only once the edge asks at the stamp's end (R173).
-// A purchase older than boughtKeep is forgotten.
+// Only a purchase still in its period is restored: one whose period ended
+// may sit in a free slot of the quota by now, and renewing it on the clock
+// would buy a stamp the edge does not ask for (R179). A record with no end,
+// from an earlier version, is dropped.
 func TestPostageRestartRenewsOnItsOwnClock(t *testing.T) {
 	home := filepath.Join(t.TempDir(), "home")
 	open := func() *buyer {
@@ -26,14 +30,17 @@ func TestPostageRestartRenewsOnItsOwnClock(t *testing.T) {
 		}
 		return b
 	}
-	var fresh, old interest.TopicID
-	fresh[0], old[0] = 1, 2
+	var fresh, ended, legacy interest.TopicID
+	fresh[0], ended[0], legacy[0] = 1, 2, 3
 	bought := time.Now().Add(-100 * time.Second)
 	b := open()
-	if err := b.state.recordBought(fresh, bought, "sheet-a"); err != nil {
+	if err := b.state.recordBought(ended, time.Now().Add(-3*time.Minute), time.Now().Add(-time.Minute), "sheet-b"); err != nil {
 		t.Fatal(err)
 	}
-	if err := b.state.recordBought(old, time.Now().Add(-boughtKeep-time.Hour), "sheet-b"); err != nil {
+	b.state.mu.Lock()
+	b.state.Bought[hex.EncodeToString(legacy[:])] = boughtRecord{At: bought.Unix(), Sheet: "sheet-c"}
+	b.state.mu.Unlock()
+	if err := b.state.recordBought(fresh, bought, bought.Add(2*time.Minute), "sheet-a"); err != nil {
 		t.Fatal(err)
 	}
 	b.unlock()
@@ -44,8 +51,8 @@ func TestPostageRestartRenewsOnItsOwnClock(t *testing.T) {
 	if p == nil || p.at.Unix() != bought.Unix() || p.sheet != "sheet-a" || p.inFlight {
 		t.Fatalf("restored purchase %+v, want bought at %v from sheet-a", p, bought)
 	}
-	if b.bought[old] != nil {
-		t.Fatal("a purchase older than boughtKeep was restored")
+	if b.bought[ended] != nil || b.bought[legacy] != nil {
+		t.Fatal("a purchase whose period ended, or with no end, was restored")
 	}
 	sts := map[interest.TopicID]interest.Status{fresh: interest.StatusOK}
 	renew := 108 * time.Second // 9/10 of a 2 min period

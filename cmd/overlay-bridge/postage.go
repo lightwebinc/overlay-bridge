@@ -305,10 +305,11 @@ func newBuyer(c config, tracker chaintracker.ChainTracker, log *slog.Logger) (*b
 		reclaimHeld: map[string]time.Time{},
 	}
 	copy(b.identity[:], priv.PubKey().Compressed())
-	// Purchases of an earlier run: renewed on their own clock, as if this
-	// run had made them. One the edge forgot (it restarted too) is bought
-	// again when the edge asks, as before.
-	for id, r := range st.boughtSince(time.Now().Add(-boughtKeep)) {
+	// Purchases of an earlier run still in their period: renewed on their
+	// own clock, as if this run had made them, since the edge holds their
+	// grants (an edge that keeps its grants across its own restart, too).
+	// One the edge forgot is bought again when the edge asks, as before.
+	for id, r := range st.boughtLive(time.Now()) {
 		b.bought[id] = &purchase{at: time.Unix(r.At, 0), sheet: r.Sheet}
 	}
 	kept := &producer.Kept{Load: func(txid string) (*transaction.Transaction, error) {
@@ -986,7 +987,7 @@ func (b *buyer) buy(ctx context.Context, a *announcer, up interest.UpstreamInfo,
 	b.bought[id] = &purchase{at: now, inFlight: true, sheet: txid}
 	b.stamps++
 	b.mu.Unlock()
-	if err := b.state.recordBought(id, now, txid); err != nil {
+	if err := b.state.recordBought(id, now, now.Add(time.Duration(t.Period)*time.Second), txid); err != nil {
 		// The purchase stands; only a restart would renew it late.
 		b.log.Warn("POSTAGE: cannot record a purchase", "topic", name, "err", err)
 	}
@@ -1040,46 +1041,49 @@ type postageState struct {
 	// value.
 	Doors map[string]*doorRecord `json:"doors"`
 	// Bought is, for each topic bought (TopicID in hex), when its last
-	// stamp was bought and from which sheet, so that a restarted bridge
-	// renews it on time instead of when the edge next asks.
+	// stamp was bought, when that stamp's period ends, and from which
+	// sheet, so that a restarted bridge renews it on time instead of when
+	// the edge next asks.
 	Bought map[string]boughtRecord `json:"bought,omitempty"`
 }
 
 // boughtRecord is a topic's last purchase.
 type boughtRecord struct {
-	At    int64  `json:"at"` // Unix seconds
+	At    int64  `json:"at"`  // Unix seconds
+	End   int64  `json:"end"` // Unix seconds: the stamp's period ends
 	Sheet string `json:"sheet"`
 }
 
-// boughtKeep is how long a purchase is remembered across restarts: longer
-// than any period an edge sells.
-const boughtKeep = 24 * time.Hour
-
-// recordBought keeps a topic's last purchase.
-func (s *postageState) recordBought(id interest.TopicID, at time.Time, sheet string) error {
+// recordBought keeps a topic's last purchase, whose stamp's period ends at
+// end, and forgets the purchases whose period has ended.
+func (s *postageState) recordBought(id interest.TopicID, at, end time.Time, sheet string) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.Bought == nil {
 		s.Bought = map[string]boughtRecord{}
 	}
-	s.Bought[hex.EncodeToString(id[:])] = boughtRecord{At: at.Unix(), Sheet: sheet}
+	s.Bought[hex.EncodeToString(id[:])] = boughtRecord{At: at.Unix(), End: end.Unix(), Sheet: sheet}
 	for k, r := range s.Bought {
-		if r.At < at.Add(-boughtKeep).Unix() {
+		if r.End <= at.Unix() {
 			delete(s.Bought, k)
 		}
 	}
 	return s.save()
 }
 
-// boughtSince are the purchases recorded after since, by topic; older ones
-// are dropped from the state.
-func (s *postageState) boughtSince(since time.Time) map[interest.TopicID]boughtRecord {
+// boughtLive are the purchases whose stamp's period has not ended at now,
+// by topic: the ones the edge holds a grant for, if it kept its grants.
+// The rest, and records with no end, are dropped from the state. A
+// purchase whose period ended is not restored: the edge may serve the
+// topic in a free slot of the quota by now, and a timed renewal would buy
+// a stamp it does not need; if it asks for one, it is bought then.
+func (s *postageState) boughtLive(now time.Time) map[interest.TopicID]boughtRecord {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	out := map[interest.TopicID]boughtRecord{}
 	for k, r := range s.Bought {
 		raw, err := hex.DecodeString(k)
-		if err != nil || len(raw) != len(interest.TopicID{}) || r.At < since.Unix() {
+		if err != nil || len(raw) != len(interest.TopicID{}) || r.End <= now.Unix() {
 			delete(s.Bought, k)
 			continue
 		}
