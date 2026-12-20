@@ -174,6 +174,7 @@ wallet of your own, then run the bridge once with the home and one of:
 | `-postage-import TXID` | import the mined payment with this txid, fetched from `-postage-chain` and checked against `-postage-headers` (both required) |
 | `-postage-import-beef FILE` | import the payment in this BEEF file (binary or hex), checked against `-postage-headers` (required). The payment must have mined |
 | `-postage-import coinbase` | mine 101 blocks to the fund address. Only on a regtest chain you run: needs `-header-network regtest`, `-postage-settle rpc:URL` and `-postage-chain asset:URL` |
+| `-postage-withdraw ADDRESS` | pay every proven coin in the pool to this address in one transaction, less the miner fee, through `-postage-settle`, and wait for its block (`-postage-chain`, `-postage-headers`). Run it with the bridge stopped: the home is locked while the bridge runs. Stamps already minted are not in the pool: the bridge reclaims them once their periods end, and a later withdrawal takes them. The home must exist. A payment the leg answers with an error, or the network refuses, gives the coins back to the pool. One that may be on the network (the leg took it, or its answer never came) keeps them out, since it may still mine: the error names its txid and the parent txids to credit again with `-postage-import` should it never mine. A pool of more than 1000 coins takes more than one run |
 
 The run prints what it added and the pool's balance, and exits without
 starting the bridge:

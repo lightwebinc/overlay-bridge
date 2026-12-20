@@ -184,6 +184,9 @@ type buyer struct {
 	// is sent to and asked about: the Payer's, unless a test sets them.
 	submit func(ctx context.Context, tx *transaction.Transaction) error
 	proof  func(ctx context.Context, txid string) (*transaction.MerklePath, uint32, error)
+	// await waits for a withdrawal's block: the Payer's, unless a test sets
+	// it.
+	await func(ctx context.Context, what string, tx *transaction.Transaction) (*transaction.MerklePath, uint32, error)
 
 	mu        sync.Mutex
 	bought    map[interest.TopicID]*purchase
@@ -321,6 +324,7 @@ func newBuyer(c config, tracker chaintracker.ChainTracker, log *slog.Logger) (*b
 	}
 	b.submit = func(ctx context.Context, tx *transaction.Transaction) error { return settler.Submit(ctx, tx) }
 	b.proof = chain.Proof
+	b.await = b.payer.Await
 	addr, _ := e.FundAddress(e.Mainnet)
 	if created {
 		log.Info("postage: created the postage home", "home", c.postageHome)

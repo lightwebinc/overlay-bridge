@@ -70,6 +70,7 @@ type config struct {
 
 	postageImport     string
 	postageImportBEEF string
+	postageWithdraw   string
 
 	engine        string
 	shadowEngine  string
@@ -155,6 +156,7 @@ func main() {
 	flag.StringVar(&c.postageHostID, "postage-host-id", "", "with -postage-home: this host's identity for the home's lease, in place of the system's: a name that stays the same across restarts, for a container. Empty = the machine identifier and host name")
 	flag.StringVar(&c.postageImport, "postage-import", "", "run once and exit: credit the -postage-home pool with the mined payment of this txid to its fund address, fetched from -postage-chain and checked against -postage-headers; or \"coinbase\" to mine 101 blocks to it (only a regtest chain you run: -header-network regtest, -postage-settle rpc:URL, -postage-chain asset:URL)")
 	flag.StringVar(&c.postageImportBEEF, "postage-import-beef", "", "run once and exit: credit the -postage-home pool with the payment in this BEEF file (binary or hex), checked against -postage-headers")
+	flag.StringVar(&c.postageWithdraw, "postage-withdraw", "", "run once and exit: pay every proven coin in the -postage-home pool to this address, less the miner fee, through -postage-settle, and wait for its block (-postage-chain, -postage-headers). Stamps already minted come back to the pool by the bridge's reclaim, not by this")
 	flag.StringVar(&c.engine, "engine", "", "BRC-22 submit base, root-mounted, no /api/v1 prefix")
 	flag.StringVar(&c.shadowEngine, "shadow-engine", "", "a second BRC-22 submit base fed every object the primary is fed, asynchronously, and compared per topic; empty = off")
 	flag.IntVar(&c.shadowWorkers, "shadow-workers", 2, "concurrent shadow submits")
@@ -212,6 +214,16 @@ func main() {
 	}
 
 	log := slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: slog.LevelInfo}))
+	if c.withdrawing() {
+		ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+		err := runPostageWithdraw(ctx, c, os.Stdout, log)
+		stop()
+		if err != nil {
+			log.Error("postage withdraw", "err", err)
+			os.Exit(1)
+		}
+		return
+	}
 	if c.importing() {
 		ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 		err := runPostageImport(ctx, c, os.Stdout)
