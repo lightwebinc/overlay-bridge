@@ -310,6 +310,13 @@ func TestPostageBuysPastTheQuota(t *testing.T) {
 	if got := perTopic(&logs, names); len(got) != 2 || got["tm_a"]+got["tm_b"]+got["tm_c"] != 2 {
 		t.Fatalf("stamps by topic %v, want one each for two topics", got)
 	}
+	st := a.postage.state
+	st.mu.Lock()
+	kept := len(st.Bought)
+	st.mu.Unlock()
+	if kept != 2 {
+		t.Errorf("%d purchases kept for a restart, want 2", kept)
+	}
 }
 
 // perTopic counts the stamps bought for each topic, from the log.

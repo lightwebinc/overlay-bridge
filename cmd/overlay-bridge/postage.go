@@ -1063,6 +1063,11 @@ func (s *postageState) recordBought(id interest.TopicID, at time.Time, sheet str
 		s.Bought = map[string]boughtRecord{}
 	}
 	s.Bought[hex.EncodeToString(id[:])] = boughtRecord{At: at.Unix(), Sheet: sheet}
+	for k, r := range s.Bought {
+		if r.At < at.Add(-boughtKeep).Unix() {
+			delete(s.Bought, k)
+		}
+	}
 	return s.save()
 }
 
