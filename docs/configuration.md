@@ -114,6 +114,7 @@ stamp's least value and the period.
 | `-postage-chain` | none | the chain view a sheet's fate is asked of, for example `asset:http://node:8090` or `woc:main`. Required with `-postage-home` |
 | `-postage-headers` | the bridge's own header chain | the header source proofs are checked against |
 | `-postage-sheet` | `32` | stamps a sheet holds, from 1 to 1023 |
+| `-postage-ahead` | `-1` | once this many stamps or fewer are left, the next sheet is minted ahead, so it has mined before the last stamp is taken. `-1` is half a sheet; `0` mints a sheet only when one runs out, and topics held on stamps then wait for its block |
 | `-postage-host-id` | the system's | this host's name for the home's lease: one that stays the same across restarts, for a container |
 
 A sheet is a funding transaction paid from the home's coin pool, its
@@ -125,8 +126,21 @@ the edge restarts, which loses what it held. A topic the edge refuses for
 any other reason is not renewed. At most one stamp a minute is spent on a
 topic.
 
+The next sheet is minted ahead, from `-postage-ahead` stamps left, and
+the bridge moves to it with no wait when the current sheet runs out. While
+it waits for its block, purchases go on from the current sheet.
+
+A stamp is coin the home keeps: the carrier that uses it is never mined.
+Once every stamp of a sheet is used and the period of the last has ended,
+with 10 minutes to spare, one transaction takes the coin of the door's used
+stamps back to the fund address, less its fee, and once it has mined the
+coin is in the pool again. The home records the reclaim before it is sent:
+one not mined is sent again every 10 minutes, and given up after six tries
+with `POSTAGE: cannot reclaim the coin of used stamps`, its sheets tried
+again an hour later.
+
 A sheet the edge refuses is retired, and the next topic is bought from a
-new sheet; its unused stamps stay on the chain. A sheet the edge cannot
+new sheet; its unused stamps are reclaimed like used ones. A sheet the edge cannot
 take yet, and one it no longer holds (it answers that it cannot judge a
 stamp on it), is handed over again after a wait of 30 seconds, doubling to
 10 minutes, and the carriers on it are sent again: no stamp is bought
@@ -215,8 +229,9 @@ topic whose objects are not arriving. An address not honored counts as
 A rising `signature_refused` event is a key the edge does not take, and
 `sign_error` a key file that cannot sign: either way nothing is announced.
 With `-postage-home`, `overlay_bridge_interest_postage_total{event}` counts
-the stamps spent (`stamp`, a purchase or a renewal) and the sheets handed to
-the edge (`sheet`); a topic held on a stamp counts as `ok`.
+the stamps spent (`stamp`, a purchase or a renewal), the sheets handed to
+the edge (`sheet`), and the sheets whose coin is back in the pool
+(`reclaimed`); a topic held on a stamp counts as `ok`.
 
 ## Engine
 

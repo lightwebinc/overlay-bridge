@@ -220,10 +220,12 @@ func startPostageBridge(t *testing.T, e *postageEdge, names []string, logs *sync
 	height := uint32(290)
 	a.postage.fund = func(_ context.Context, lock *script.Script, sats uint64, count int) (*transaction.Transaction, *transaction.MerklePath, uint32, error) {
 		funded.Add(1)
+		// A sheet minted ahead is funded on a goroutine of its own.
 		e.mu.Lock()
 		e.sheetSats = append(e.sheetSats, sats)
-		e.mu.Unlock()
 		height++
+		height := height
+		e.mu.Unlock()
 		nowhere := chainhash.Hash(bytes.Repeat([]byte{byte(height)}, 32))
 		sheet := transaction.NewTransaction()
 		sheet.AddInput(&transaction.TransactionInput{SourceTXID: &nowhere, UnlockingScript: &script.Script{},
@@ -410,6 +412,9 @@ func TestPostageFlags(t *testing.T) {
 		"-postage-settle, -postage-chain needs -postage-home": {interestBind: "[::]:0", postageSettle: "arc:https://x.invalid", postageChain: "woc:test"},
 		"-postage-sheet needs -postage-home":                  {interestUpstream: "[::1]:8729", interestBind: "[::]:0", postageSheet: 5},
 		"-postage-host-id needs -postage-home":                {interestUpstream: "[::1]:8729", interestBind: "[::]:0", postageHostID: "c1"},
+		"-postage-ahead needs -postage-home":                  {interestUpstream: "[::1]:8729", interestBind: "[::]:0", postageAhead: 3},
+		"-postage-ahead -2":                                   base(func(c *config) { c.postageAhead = -2 }),
+		"-postage-ahead 1024":                                 base(func(c *config) { c.postageAhead = 1024 }),
 		"mutually exclusive":                                  base(func(c *config) { c.interestKeyFile = "/nonexistent" }),
 		"needs -interest-upstream":                            base(func(c *config) { c.interestUpstream = "" }),
 		"exactly one -interest-upstream":                      base(func(c *config) { c.interestUpstream = "[::1]:8729,[::1]:8730" }),

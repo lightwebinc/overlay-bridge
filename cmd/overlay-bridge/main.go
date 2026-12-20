@@ -65,6 +65,7 @@ type config struct {
 	postageChain   string
 	postageHeaders string
 	postageSheet   int
+	postageAhead   int
 	postageHostID  string
 
 	postageImport     string
@@ -150,6 +151,7 @@ func main() {
 	flag.StringVar(&c.postageChain, "postage-chain", "", "with -postage-home: the chain view a sheet's fate is asked of, for example asset:http://node:8090 or woc:main")
 	flag.StringVar(&c.postageHeaders, "postage-headers", "", "with -postage-home: the header source proofs are checked against; empty = this bridge's own header chain")
 	flag.IntVar(&c.postageSheet, "postage-sheet", defaultSheet, "with -postage-home: stamps a sheet holds, from 1 to 1023")
+	flag.IntVar(&c.postageAhead, "postage-ahead", aheadHalf, "with -postage-home: once this many stamps or fewer are left, the next sheet is minted ahead, so it has mined before it is needed; -1 = half a sheet, 0 = only when a sheet runs out")
 	flag.StringVar(&c.postageHostID, "postage-host-id", "", "with -postage-home: this host's identity for the home's lease, in place of the system's: a name that stays the same across restarts, for a container. Empty = the machine identifier and host name")
 	flag.StringVar(&c.postageImport, "postage-import", "", "run once and exit: credit the -postage-home pool with the mined payment of this txid to its fund address, fetched from -postage-chain and checked against -postage-headers; or \"coinbase\" to mine 101 blocks to it (only a regtest chain you run: -header-network regtest, -postage-settle rpc:URL, -postage-chain asset:URL)")
 	flag.StringVar(&c.postageImportBEEF, "postage-import-beef", "", "run once and exit: credit the -postage-home pool with the payment in this BEEF file (binary or hex), checked against -postage-headers")
