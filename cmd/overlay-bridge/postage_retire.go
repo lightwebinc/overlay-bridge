@@ -89,7 +89,8 @@ func (b *buyer) retireHome(ctx context.Context, out io.Writer) {
 		if n, value, at := b.state.waiting(key, sats, now.Add(-reclaimMargin)); n > 0 {
 			_, _ = fmt.Fprintf(out, "%d sheet(s) holding %d sat in stamps cannot come back yet: a stamp of each may still hold a topic at an edge; run the withdrawal again after %s\n",
 				n, value, at.Add(reclaimMargin).UTC().Format(time.RFC3339))
-		} else if b.state.reclaiming(key) == nil && len(b.state.reclaimable(key, now.Add(-reclaimMargin))) > 0 {
+		}
+		if b.state.reclaiming(key) == nil && len(b.state.reclaimable(key, now.Add(-reclaimMargin))) > 0 {
 			_, _ = fmt.Fprintf(out, "stamps that could not be reclaimed in this run stay on the chain under this home's key: run the withdrawal again\n")
 		}
 	}
@@ -112,7 +113,12 @@ func (b *buyer) heldSheets(ctx context.Context, key string, out io.Writer) ([]fu
 	}
 	var held []funding.Tree
 	for _, p := range pend {
-		r, err := tr.Recover(ctx, p.Tree, p.Coin)
+		// A sheet the node holds and has not mined is waited for, but not
+		// for the hour a running bridge gives it.
+		_, _ = fmt.Fprintf(out, "asking after sheet %s, signed and not yet used\n", p.Tree.Txid)
+		rctx, cancel := context.WithTimeout(ctx, retireWait)
+		r, err := tr.Recover(rctx, p.Tree, p.Coin)
+		cancel()
 		if errors.Is(err, producer.ErrPublish) {
 			err = nil
 		}
@@ -166,9 +172,9 @@ func (s *postageState) closeAll(d string, held []funding.Tree) (int, error) {
 	if r.Current != nil {
 		r.Current.Next = r.Current.Count
 	}
-	if n == 0 && len(held) == 0 {
-		return 0, nil
-	}
+	// Saved even when nothing was closed: a state from before reclaims
+	// keeps the free times its load gave it, so they are not a day ahead
+	// again at every run.
 	return n, s.save()
 }
 

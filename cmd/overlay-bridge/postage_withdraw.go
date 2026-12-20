@@ -89,6 +89,12 @@ func (b *buyer) withdraw(ctx context.Context, addr string, out io.Writer) error 
 		return err
 	}
 	b.retireHome(ctx, out)
+	// An interrupt while the reclaims were waited for ends the run here:
+	// coins taken from the pool after it could not be paid out, and would
+	// be kept out as a payment that may have reached the network.
+	if err := ctx.Err(); err != nil {
+		return fmt.Errorf("interrupted before the payment was built; the pool is untouched: %w", err)
+	}
 	ins, err := b.payer.TakeSmall(ctx, math.MaxUint64, withdrawMax)
 	if errors.Is(err, bwallet.ErrNoSpendable) {
 		return fmt.Errorf("the pool holds no proven coin to withdraw (%d sat in %d coin(s) in all)", b.e.Pool.Balance(), b.e.Pool.Count())

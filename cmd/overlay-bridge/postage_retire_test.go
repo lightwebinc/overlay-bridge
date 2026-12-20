@@ -215,3 +215,33 @@ func TestPostageWithdrawReclaimNotMined(t *testing.T) {
 		t.Fatalf("said %q", out.String())
 	}
 }
+
+// An interrupt while the reclaims are waited for ends the run before any
+// coin is taken from the pool: nothing was paid, so nothing is kept out.
+func TestPostageWithdrawInterruptedWhileRetiring(t *testing.T) {
+	fastRetire(t, 10*time.Second)
+	b, key, _, _, leg := retireBuyer(t, time.Now().Add(-2*time.Hour))
+	ctx, cancel := context.WithCancel(context.Background())
+	b.submit = func(c context.Context, tx *transaction.Transaction) error {
+		if c.Err() != nil {
+			return c.Err()
+		}
+		cancel() // the reclaim is sent, then the operator interrupts
+		return leg.submit(c, tx)
+	}
+	addr, _ := testAddress(t)
+	var out bytes.Buffer
+	err := b.withdraw(ctx, addr, &out)
+	if err == nil || !strings.Contains(err.Error(), "the pool is untouched") {
+		t.Fatalf("err %v, want the interrupt reported\n%s", err, out.String())
+	}
+	if n := len(leg.all()); n != 1 {
+		t.Fatalf("%d transactions sent, want the reclaim only", n)
+	}
+	if got := b.e.Pool.Balance(); got != 50000 || b.e.Pool.Count() != 1 {
+		t.Fatalf("pool %d sat in %d coin(s), want its 50000 untouched", got, b.e.Pool.Count())
+	}
+	if r := readState(t, b).Doors[key]; r.Reclaim == nil {
+		t.Fatalf("the reclaim sent before the interrupt is not kept: %+v", r)
+	}
+}
