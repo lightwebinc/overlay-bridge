@@ -305,6 +305,12 @@ func newBuyer(c config, tracker chaintracker.ChainTracker, log *slog.Logger) (*b
 		reclaimHeld: map[string]time.Time{},
 	}
 	copy(b.identity[:], priv.PubKey().Compressed())
+	// Purchases of an earlier run: renewed on their own clock, as if this
+	// run had made them. One the edge forgot (it restarted too) is bought
+	// again when the edge asks, as before.
+	for id, r := range st.boughtSince(time.Now().Add(-boughtKeep)) {
+		b.bought[id] = &purchase{at: time.Unix(r.At, 0), sheet: r.Sheet}
+	}
 	kept := &producer.Kept{Load: func(txid string) (*transaction.Transaction, error) {
 		if t := st.tree(txid); t != nil {
 			return funding.Rebuild(t.RawHex, t.BumpHex, t.BeefHex)
@@ -976,9 +982,14 @@ func (b *buyer) buy(ctx context.Context, a *announcer, up interest.UpstreamInfo,
 	}
 	ext := interest.AppendProof(bytes.Clone(a.ext), door.ProofCarrier, c.Bytes())
 	b.mu.Lock()
-	b.bought[id] = &purchase{at: b.now(), inFlight: true, sheet: txid}
+	now := b.now()
+	b.bought[id] = &purchase{at: now, inFlight: true, sheet: txid}
 	b.stamps++
 	b.mu.Unlock()
+	if err := b.state.recordBought(id, now, txid); err != nil {
+		// The purchase stands; only a restart would renew it late.
+		b.log.Warn("POSTAGE: cannot record a purchase", "topic", name, "err", err)
+	}
 	a.client.Set(id, ext)
 	b.buyBackoff, b.buyAfter = 0, time.Time{}
 	b.log.Info("postage: topic bought with a stamp", "topic", name, "sheet", txid, "stamp", vout, "sats", stampSats(t))
@@ -1028,6 +1039,55 @@ type postageState struct {
 	// Doors is keyed by sheetKey: the door's key in hex and the stamps'
 	// value.
 	Doors map[string]*doorRecord `json:"doors"`
+	// Bought is, for each topic bought (TopicID in hex), when its last
+	// stamp was bought and from which sheet, so that a restarted bridge
+	// renews it on time instead of when the edge next asks.
+	Bought map[string]boughtRecord `json:"bought,omitempty"`
+}
+
+// boughtRecord is a topic's last purchase.
+type boughtRecord struct {
+	At    int64  `json:"at"` // Unix seconds
+	Sheet string `json:"sheet"`
+}
+
+// boughtKeep is how long a purchase is remembered across restarts: longer
+// than any period an edge sells.
+const boughtKeep = 24 * time.Hour
+
+// recordBought keeps a topic's last purchase.
+func (s *postageState) recordBought(id interest.TopicID, at time.Time, sheet string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.Bought == nil {
+		s.Bought = map[string]boughtRecord{}
+	}
+	s.Bought[hex.EncodeToString(id[:])] = boughtRecord{At: at.Unix(), Sheet: sheet}
+	for k, r := range s.Bought {
+		if r.At < at.Add(-boughtKeep).Unix() {
+			delete(s.Bought, k)
+		}
+	}
+	return s.save()
+}
+
+// boughtSince are the purchases recorded after since, by topic; older ones
+// are dropped from the state.
+func (s *postageState) boughtSince(since time.Time) map[interest.TopicID]boughtRecord {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	out := map[interest.TopicID]boughtRecord{}
+	for k, r := range s.Bought {
+		raw, err := hex.DecodeString(k)
+		if err != nil || len(raw) != len(interest.TopicID{}) || r.At < since.Unix() {
+			delete(s.Bought, k)
+			continue
+		}
+		var id interest.TopicID
+		copy(id[:], raw)
+		out[id] = r
+	}
+	return out
 }
 
 type doorRecord struct {
