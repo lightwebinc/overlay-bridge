@@ -24,9 +24,10 @@ import (
 
 // The postage home's coin pool is emptied by a run of its own: the bridge
 // opens the home, pays every proven coin in the pool to one address, less
-// the miner fee, waits for the block, says what it paid, and exits. Stamps
-// already minted are not coin: they come back to the pool by the bridge's
-// reclaim once their periods have ended, and a later withdrawal takes them.
+// the miner fee, waits for the block, says what it paid, and exits. The
+// home's sheets of stamps are retired first (retireHome), so the coin of
+// their stamps is paid out too: all of it at once, but for sheets with a
+// stamp still inside its period, which a later withdrawal takes.
 //
 // A payment that may have reached the network is never given back to the
 // pool: it may still mine, and a coin handed out again would be spent
@@ -87,6 +88,7 @@ func (b *buyer) withdraw(ctx context.Context, addr string, out io.Writer) error 
 	if err != nil {
 		return err
 	}
+	b.retireHome(ctx, out)
 	ins, err := b.payer.TakeSmall(ctx, math.MaxUint64, withdrawMax)
 	if errors.Is(err, bwallet.ErrNoSpendable) {
 		return fmt.Errorf("the pool holds no proven coin to withdraw (%d sat in %d coin(s) in all)", b.e.Pool.Balance(), b.e.Pool.Count())
