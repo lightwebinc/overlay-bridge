@@ -201,6 +201,7 @@ type buyer struct {
 	trees      map[string]*producer.Trees // by sheetKey
 	recovered  map[string]time.Time       // last recovery of each key's records
 	recoverOK  map[string]bool            // whether it settled them
+	heldSaid   map[string]bool            // sheets held for a switch whose being mined was logged
 	tokens     uint64                     // the client's sessions with the edge
 	tokensSeen bool
 	sessionAt  time.Time // when the last new session was noticed
@@ -300,7 +301,7 @@ func newBuyer(c config, tracker chaintracker.ChainTracker, log *slog.Logger) (*b
 		log: log, e: e, sg: sg, priv: priv, count: c.postageSheet, ahead: uint32(ahead), state: st, unlock: unlock, //nolint:gosec // checked: at most 1023
 		every: time.Second, gap: buyGap, now: time.Now, retryMin: sheetRetryMin, retryMax: sheetRetryMax, settle: 5 * time.Second,
 		bought: map[interest.TopicID]*purchase{}, sheetInfo: map[string]*sheetInfo{},
-		trees: map[string]*producer.Trees{}, recovered: map[string]time.Time{}, recoverOK: map[string]bool{},
+		trees: map[string]*producer.Trees{}, recovered: map[string]time.Time{}, recoverOK: map[string]bool{}, heldSaid: map[string]bool{},
 		reclaimHeld: map[string]time.Time{},
 	}
 	copy(b.identity[:], priv.PubKey().Compressed())
@@ -848,7 +849,16 @@ func (b *buyer) recover(ctx context.Context, key string, tr *producer.Trees) boo
 		}
 		switch r.Outcome {
 		case producer.TreeAdopted, producer.TreeHeld:
-			b.log.Info("postage: a sheet signed earlier is mined", "sheet", p.Tree.Txid, "stamps", r.Tree.Count)
+			// A sheet held for a switch stays pending, and is asked about
+			// every minute until it is used: that it is mined is news once.
+			if !b.heldSaid[p.Tree.Txid] {
+				b.log.Info("postage: a sheet signed earlier is mined", "sheet", p.Tree.Txid, "stamps", r.Tree.Count)
+			}
+			if r.Outcome == producer.TreeHeld {
+				b.heldSaid[p.Tree.Txid] = true
+			} else {
+				delete(b.heldSaid, p.Tree.Txid) // adopted: never asked about again
+			}
 		case producer.CoinSpent:
 			_ = b.state.dropPending(key, p.Tree.Txid)
 			b.log.Info("postage: a sheet signed earlier never mined; its coin was spent by another transaction", "sheet", p.Tree.Txid, "by", r.By)

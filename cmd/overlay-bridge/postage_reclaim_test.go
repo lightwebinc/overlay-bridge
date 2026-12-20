@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -371,5 +372,66 @@ func TestPostageStateBeforeReclaims(t *testing.T) {
 	}
 	if got := s.reclaimable("d", time.Now().Add(reclaimLegacyPeriod+time.Minute)); len(got) != 1 || got[0].Txid != "used" {
 		t.Fatalf("reclaimable after a day: %v", got)
+	}
+}
+
+// A sheet minted ahead stays pending until it is used and is asked about
+// every minute: that it is mined is logged once, not every minute.
+func TestPostageHeldSheetLoggedOnce(t *testing.T) {
+	tr := &goldentest.Tracker{Roots: map[uint32]string{}, Tip: 300}
+	b, err := newBuyer(config{
+		interestUpstream: "[::1]:8729", postageHome: filepath.Join(t.TempDir(), "home"),
+		postageSettle: "arc:https://arc.invalid", postageChain: "woc:test", postageSheet: 4, postageAhead: 3,
+	}, tr, slog.New(slog.DiscardHandler))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(b.unlock)
+	var calls atomic.Int32
+	b.fund = func(_ context.Context, lock *script.Script, sats uint64, count int) (*transaction.Transaction, *transaction.MerklePath, uint32, error) {
+		n := calls.Add(1)
+		nowhere := chainhash.Hash(bytes.Repeat([]byte{byte(n)}, 32))
+		sheet := transaction.NewTransaction()
+		sheet.AddInput(&transaction.TransactionInput{SourceTXID: &nowhere, UnlockingScript: &script.Script{},
+			SequenceNumber: transaction.MaxTxInSequenceNum})
+		for range count {
+			sheet.AddOutput(&transaction.TransactionOutput{Satoshis: sats, LockingScript: lock})
+		}
+		goldentest.Proven(sheet, 290+uint32(n))
+		return sheet, sheet.MerklePath, 290 + uint32(n), nil
+	}
+	var doorKey [33]byte
+	doorKey[0] = 2
+	doorKey[32] = 1
+	trees, _, _, err := b.treesFor(doorKey, 100)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := context.Background()
+	if _, _, err := trees.Spend(ctx, 1); err != nil {
+		t.Fatal(err)
+	}
+	if err := trees.Wait(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if len(trees.Held()) != 1 {
+		t.Fatalf("%d sheets held, want the one minted ahead", len(trees.Held()))
+	}
+	// A sheet the pool mints is recorded by Prepare; this test's funder
+	// skips it, so the record is written here.
+	key := makeSheetKey(doorKey, 100)
+	if err := b.state.prepare(key, trees.Held()[0], bwallet.Output{TxID: "bb"}); err != nil {
+		t.Fatal(err)
+	}
+	var logs syncBuffer
+	b.log = slog.New(slog.NewTextHandler(&logs, nil))
+	for range 3 {
+		delete(b.recovered, key)
+		if !b.recover(ctx, key, trees) {
+			t.Fatal("a held sheet held purchases off")
+		}
+	}
+	if n := strings.Count(logs.String(), "a sheet signed earlier is mined"); n != 1 {
+		t.Fatalf("a held sheet's being mined logged %d times over three recoveries, want 1:\n%s", n, logs.String())
 	}
 }
