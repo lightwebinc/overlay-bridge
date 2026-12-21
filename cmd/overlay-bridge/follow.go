@@ -88,7 +88,7 @@ type origin struct {
 	// The engine's host evidence (GET /hostEvidence): its sheet and a
 	// carrier for each topic it wants. noEvidence: it answered that it
 	// offers none. What it last offered stands while it does not answer.
-	sheet      []byte
+	sheets     [][]byte
 	carriers   map[string][]byte
 	noEvidence bool
 }
@@ -438,13 +438,13 @@ func (fo *follower) offerEvidence(ctx context.Context) {
 		if o.static || o.noEvidence {
 			continue
 		}
-		sheet, carriers, status, err := fo.askEvidence(ctx, o)
+		sheets, carriers, status, err := fo.askEvidence(ctx, o)
 		fo.mu.Lock()
 		switch {
 		case err == nil && status == http.StatusOK:
-			o.sheet, o.carriers = sheet, carriers
+			o.sheets, o.carriers = sheets, carriers
 		case err == nil && (status == http.StatusNotFound || status == http.StatusMethodNotAllowed || status == http.StatusNotImplemented):
-			o.noEvidence, o.sheet, o.carriers = true, nil, nil
+			o.noEvidence, o.sheets, o.carriers = true, nil, nil
 		case err != nil:
 			fo.log.Debug("host evidence: an engine's answer is not usable; keeping what it last offered", "engine", o.base, "err", err)
 		}
@@ -454,9 +454,7 @@ func (fo *follower) offerEvidence(ctx context.Context) {
 	byTopic := map[string][]byte{}
 	var sheets [][]byte
 	for _, o := range fo.origins {
-		if o.sheet != nil {
-			sheets = append(sheets, o.sheet)
-		}
+		sheets = append(sheets, o.sheets...)
 	}
 	for _, n := range fo.carried() {
 		// The engine its route sends it to, else any engine that offers
@@ -476,14 +474,18 @@ func (fo *follower) offerEvidence(ctx context.Context) {
 	fo.evidence(byTopic, sheets)
 }
 
-// hostEvidence is the engine's answer: hex of its sheet, and of a carrier
-// for each topic name.
+// hostEvidence is the engine's answer: hex of its sheets (a host may hold
+// carriers on two after it moves to a new one), and of a carrier for each
+// topic name.
 type hostEvidence struct {
-	Sheet  string            `json:"sheet"`
+	Sheets []string          `json:"sheets"`
 	Topics map[string]string `json:"topics"`
 }
 
-func (fo *follower) askEvidence(ctx context.Context, o *origin) (sheet []byte, carriers map[string][]byte, status int, err error) {
+// maxSheets bounds the sheets taken from one engine.
+const maxSheets = 4
+
+func (fo *follower) askEvidence(ctx context.Context, o *origin) (sheets [][]byte, carriers map[string][]byte, status int, err error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, o.base+evidencePath, nil)
 	if err != nil {
 		return nil, nil, 0, err
@@ -509,12 +511,19 @@ func (fo *follower) askEvidence(ctx context.Context, o *origin) (sheet []byte, c
 	if err := json.Unmarshal(body, &he); err != nil {
 		return nil, nil, 0, fmt.Errorf("the evidence is not JSON: %w", err)
 	}
-	if he.Sheet == "" {
+	if len(he.Sheets) == 0 {
 		// Nothing minted yet: no sheet, so no carrier stands.
 		return nil, map[string][]byte{}, http.StatusOK, nil
 	}
-	if sheet, err = hex.DecodeString(he.Sheet); err != nil {
-		return nil, nil, 0, fmt.Errorf("the sheet is not hex: %w", err)
+	if len(he.Sheets) > maxSheets {
+		return nil, nil, 0, fmt.Errorf("%d sheets, at most %d", len(he.Sheets), maxSheets)
+	}
+	for _, h := range he.Sheets {
+		b, err := hex.DecodeString(h)
+		if err != nil || len(b) == 0 {
+			return nil, nil, 0, errors.New("a sheet is not hex")
+		}
+		sheets = append(sheets, b)
 	}
 	carriers = make(map[string][]byte, len(he.Topics))
 	for n, v := range he.Topics {
@@ -527,5 +536,5 @@ func (fo *follower) askEvidence(ctx context.Context, o *origin) (sheet []byte, c
 		}
 		carriers[strings.TrimSpace(n)] = c
 	}
-	return sheet, carriers, http.StatusOK, nil
+	return sheets, carriers, http.StatusOK, nil
 }
