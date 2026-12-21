@@ -94,7 +94,7 @@ func TestEvidenceRidesTheRecord(t *testing.T) {
 	go func() { done <- a.Serve(ctx) }()
 	defer func() { cancel(); <-done }()
 
-	eng := &evidenceEngine{he: hostEvidence{Sheet: hex.EncodeToString([]byte("sheet")),
+	eng := &evidenceEngine{he: hostEvidence{Sheets: []string{hex.EncodeToString([]byte("sheet"))},
 		Topics: map[string]string{"tm_a": hex.EncodeToString([]byte("carrier 1"))}}}
 	srv := httptest.NewServer(eng)
 	defer srv.Close()
