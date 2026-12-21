@@ -554,6 +554,11 @@ func run(c config, log *slog.Logger) error {
 				go reconcileTopics(ctx, c, next, log) // up to 15 s: never holds the next ask
 			}
 		}
+		if ann != nil {
+			// Host evidence the engines offer rides each topic's record up;
+			// an engine that offers none (404) is not asked again.
+			follow.evidence = ann.setEvidence
+		}
 		tasks.go_("topics-follow", func(ctx context.Context) error { return follow.run(ctx, apply) })
 	}
 

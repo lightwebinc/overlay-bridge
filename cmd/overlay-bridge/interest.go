@@ -1,7 +1,9 @@
 package main
 
 import (
+	"bytes"
 	"context"
+	"crypto/sha256"
 	"encoding/hex"
 	"errors"
 	"fmt"
@@ -19,6 +21,7 @@ import (
 
 	ec "github.com/bsv-blockchain/go-sdk/primitives/ec"
 	"github.com/bsv-blockchain/go-sdk/transaction/chaintracker"
+	"github.com/lightwebinc/bcommon/door"
 	"github.com/lightwebinc/bcommon/interestsig"
 	"github.com/prometheus/client_golang/prometheus"
 
@@ -82,6 +85,16 @@ type announcer struct {
 	// postage buys the topics past the interest quota (-postage-home), or
 	// is nil.
 	postage *buyer
+
+	// signs: the client speaks wire version 1, which carries host evidence.
+	// proof is the stamp a topic was bought with (ExtProof value); evidence
+	// is the host evidence carrier an engine offers for a topic; kept the
+	// engines' sheets handed upward. Each record is a.ext, then the proof,
+	// then the evidence.
+	signs    bool
+	proof    map[interest.TopicID][]byte
+	evidence map[interest.TopicID][]byte
+	kept     map[[32]byte]bool
 }
 
 // maxLifetime is the longest lifetime the wire can ask for; the next value
@@ -157,6 +170,7 @@ func newAnnouncer(c config, names []string, tracker chaintracker.ChainTracker, l
 		deliverTo: deliverTo, ext: ext,
 		names:  make(map[interest.TopicID]string, len(names)),
 		status: make(map[interest.TopicID]interest.Status, len(names)),
+		proof:  map[interest.TopicID][]byte{}, evidence: map[interest.TopicID][]byte{}, kept: map[[32]byte]bool{},
 	}
 	var sign func([]byte) ([]byte, error)
 	keyPub := ""
@@ -175,6 +189,7 @@ func newAnnouncer(c config, names []string, tracker chaintracker.ChainTracker, l
 		// be the key the edge sees sign.
 		sign, keyPub = interestsig.Signer(a.postage.priv), a.postage.sg.IdentityHex()
 	}
+	a.signs = sign != nil
 	a.client = interest.NewClient(interest.ClientConfig{
 		SenderID:  interest.NewSenderID(c.interestLabel),
 		Upstreams: ups,
@@ -256,11 +271,105 @@ func (a *announcer) update(names []string) {
 	}
 	a.mu.Unlock()
 	// Outside the lock: the client may report a status from inside a call.
+	a.mu.Lock()
+	for _, id := range drop {
+		delete(a.proof, id)
+		delete(a.evidence, id)
+	}
+	exts := make([][]byte, len(add))
+	for i, id := range add {
+		exts[i] = a.extLocked(id)
+	}
+	a.mu.Unlock()
 	for _, id := range drop {
 		a.client.Remove(id)
 	}
-	for _, id := range add {
-		a.client.Set(id, a.ext)
+	for i, id := range add {
+		a.client.Set(id, exts[i])
+	}
+}
+
+// extLocked is a topic's record extension: the delivery address, the
+// stamp it was bought with, and the host evidence an engine offers for it.
+// The caller holds a.mu.
+func (a *announcer) extLocked(id interest.TopicID) []byte {
+	ext := bytes.Clone(a.ext)
+	if p := a.proof[id]; p != nil {
+		ext = interest.AppendProof(ext, door.ProofCarrier, p)
+	}
+	if e := a.evidence[id]; e != nil {
+		if v, err := interest.AppendEvidence(nil, []interest.Evidence{{Kind: interest.EvidenceHost, Value: e}}); err == nil {
+			ext = append(ext, v...)
+		}
+	}
+	return ext
+}
+
+// setProof announces a topic with the stamp it was bought with.
+func (a *announcer) setProof(id interest.TopicID, carrier []byte) {
+	a.mu.Lock()
+	a.proof[id] = bytes.Clone(carrier)
+	ext := a.extLocked(id)
+	a.mu.Unlock()
+	a.client.Set(id, ext)
+}
+
+// setEvidence takes the engines' host evidence: each carried topic is
+// announced again when its carrier changed, and the engines' sheets are
+// handed upward and kept (interest.Client.Keep), so a hop above can check
+// the carriers. The bridge checks nothing itself; each hop decides. Only a
+// signing bridge carries evidence: wire version 0 has none.
+func (a *announcer) setEvidence(byTopic map[string][]byte, sheets [][]byte) {
+	if !a.signs {
+		return
+	}
+	type upd struct {
+		id  interest.TopicID
+		ext []byte
+	}
+	var us []upd
+	a.mu.Lock()
+	for id, n := range a.names {
+		c := byTopic[n]
+		if bytes.Equal(c, a.evidence[id]) {
+			continue
+		}
+		if c == nil {
+			delete(a.evidence, id)
+		} else {
+			a.evidence[id] = bytes.Clone(c)
+		}
+		us = append(us, upd{id, a.extLocked(id)})
+	}
+	want := map[[32]byte][]byte{}
+	for _, s := range sheets {
+		want[sha256.Sum256(s)] = s
+	}
+	var keep [][]byte
+	var drop [][32]byte
+	for h, s := range want {
+		if !a.kept[h] {
+			a.kept[h] = true
+			keep = append(keep, s)
+		}
+	}
+	for h := range a.kept {
+		if _, ok := want[h]; !ok {
+			delete(a.kept, h)
+			drop = append(drop, h)
+		}
+	}
+	a.mu.Unlock()
+	for _, s := range keep {
+		if err := a.client.Keep(interest.ObjectSheet, s); err != nil {
+			a.log.Warn("host evidence: a sheet cannot be handed upward", "err", err)
+		}
+	}
+	for _, h := range drop {
+		a.client.Drop(h)
+	}
+	for _, u := range us {
+		a.client.Set(u.id, u.ext)
 	}
 }
 

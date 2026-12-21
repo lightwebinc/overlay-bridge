@@ -1,6 +1,7 @@
 package main
 
 import (
+	"encoding/hex"
 	"bytes"
 	"context"
 	"encoding/json"
@@ -49,7 +50,18 @@ type follower struct {
 	mu      sync.Mutex
 	current []string // sorted; what the bridge carries now
 	changes uint64
+
+	// evidence, when set, is given the engines' host evidence after each
+	// round of asks: a carrier for each carried topic whose engine offers
+	// one, and every engine's sheet. Nil asks no engine for evidence.
+	evidence func(byTopic map[string][]byte, sheets [][]byte)
 }
+
+// evidencePath is the engine's read-only route for its host evidence.
+const evidencePath = "/hostEvidence"
+
+// maxEvidence bounds the evidence answer read.
+const maxEvidence = 4 << 20
 
 type followRoute struct {
 	route  *feed.Route // for Matches
@@ -69,6 +81,12 @@ type origin struct {
 	// up is the last read's outcome; failing marks a failure that has been
 	// logged and not yet a recovery.
 	up, failing bool
+	// The engine's host evidence (GET /hostEvidence): its sheet and a
+	// carrier for each topic it wants. noEvidence: it answered that it
+	// offers none. What it last offered stands while it does not answer.
+	sheet      []byte
+	carriers   map[string][]byte
+	noEvidence bool
 }
 
 // listPath is the standard route that lists an overlay host's topic managers.
@@ -227,6 +245,7 @@ func (fo *follower) run(ctx context.Context, apply func(names []string)) error {
 				fo.read(ctx, o, true)
 			}
 		}
+		fo.offerEvidence(ctx)
 		fo.mu.Lock()
 		next, prev := fo.carried(), fo.current
 		if slices.Equal(prev, next) {
@@ -403,4 +422,94 @@ func nameSet(names []string) map[string]struct{} {
 		s[n] = struct{}{}
 	}
 	return s
+}
+
+// offerEvidence asks each listing engine for its host evidence and hands
+// what the carried topics have to fo.evidence.
+func (fo *follower) offerEvidence(ctx context.Context) {
+	if fo.evidence == nil {
+		return
+	}
+	for _, o := range fo.origins {
+		if o.static || o.noEvidence {
+			continue
+		}
+		sheet, carriers, status, err := fo.askEvidence(ctx, o)
+		fo.mu.Lock()
+		switch {
+		case err == nil && status == http.StatusOK:
+			o.sheet, o.carriers = sheet, carriers
+		case err == nil && (status == http.StatusNotFound || status == http.StatusMethodNotAllowed || status == http.StatusNotImplemented):
+			o.noEvidence, o.sheet, o.carriers = true, nil, nil
+		case err != nil:
+			fo.log.Debug("host evidence: an engine's answer is not usable; keeping what it last offered", "engine", o.base, "err", err)
+		}
+		fo.mu.Unlock()
+	}
+	fo.mu.Lock()
+	byTopic := map[string][]byte{}
+	var sheets [][]byte
+	for _, o := range fo.origins {
+		if o.sheet != nil {
+			sheets = append(sheets, o.sheet)
+		}
+	}
+	for _, n := range fo.carried() {
+		if c := fo.originOf(n).carriers[n]; c != nil {
+			byTopic[n] = c
+		}
+	}
+	fo.mu.Unlock()
+	fo.evidence(byTopic, sheets)
+}
+
+// hostEvidence is the engine's answer: hex of its sheet, and of a carrier
+// for each topic name.
+type hostEvidence struct {
+	Sheet  string            `json:"sheet"`
+	Topics map[string]string `json:"topics"`
+}
+
+func (fo *follower) askEvidence(ctx context.Context, o *origin) (sheet []byte, carriers map[string][]byte, status int, err error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, o.base+evidencePath, nil)
+	if err != nil {
+		return nil, nil, 0, err
+	}
+	req.Header.Set("Accept", "application/json")
+	resp, err := fo.client.Do(req)
+	if err != nil {
+		return nil, nil, 0, err
+	}
+	defer func() { _ = resp.Body.Close() }()
+	if resp.StatusCode != http.StatusOK {
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 64<<10))
+		return nil, nil, resp.StatusCode, nil
+	}
+	body, err := io.ReadAll(io.LimitReader(resp.Body, maxEvidence+1))
+	if err != nil {
+		return nil, nil, 0, err
+	}
+	if len(body) > maxEvidence {
+		return nil, nil, 0, fmt.Errorf("the evidence exceeds %d bytes", maxEvidence)
+	}
+	var he hostEvidence
+	if err := json.Unmarshal(body, &he); err != nil {
+		return nil, nil, 0, fmt.Errorf("the evidence is not JSON: %w", err)
+	}
+	if he.Sheet == "" {
+		// Nothing minted yet: no sheet, so no carrier stands.
+		return nil, map[string][]byte{}, http.StatusOK, nil
+	}
+	if sheet, err = hex.DecodeString(he.Sheet); err != nil {
+		return nil, nil, 0, fmt.Errorf("the sheet is not hex: %w", err)
+	}
+	carriers = make(map[string][]byte, len(he.Topics))
+	for n, v := range he.Topics {
+		c, err := hex.DecodeString(v)
+		if err != nil || len(c) == 0 {
+			return nil, nil, 0, fmt.Errorf("the carrier for %q is not hex", n)
+		}
+		carriers[strings.TrimSpace(n)] = c
+	}
+	return sheet, carriers, http.StatusOK, nil
 }
