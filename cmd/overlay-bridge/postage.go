@@ -981,7 +981,6 @@ func (b *buyer) buy(ctx context.Context, a *announcer, up interest.UpstreamInfo,
 		b.failBuy("a stamp's carrier", err)
 		return false
 	}
-	ext := interest.AppendProof(bytes.Clone(a.ext), door.ProofCarrier, c.Bytes())
 	b.mu.Lock()
 	now := b.now()
 	b.bought[id] = &purchase{at: now, inFlight: true, sheet: txid}
@@ -991,7 +990,7 @@ func (b *buyer) buy(ctx context.Context, a *announcer, up interest.UpstreamInfo,
 		// The purchase stands; only a restart would renew it late.
 		b.log.Warn("POSTAGE: cannot record a purchase", "topic", name, "err", err)
 	}
-	a.client.Set(id, ext)
+	a.setProof(id, c.Bytes())
 	b.buyBackoff, b.buyAfter = 0, time.Time{}
 	b.log.Info("postage: topic bought with a stamp", "topic", name, "sheet", txid, "stamp", vout, "sats", stampSats(t))
 	return true

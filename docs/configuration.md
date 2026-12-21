@@ -185,6 +185,18 @@ overlay-bridge -postage-home /var/lib/overlay-bridge/postage \
   -postage-import 0000000000000000000000000000000000000000000000000000000000000000
 ```
 
+### Host evidence from the engine
+
+With `-topics-from engine` and a signing bridge (`-interest-key-file` or
+`-postage-home`), the bridge also asks each engine for its host evidence,
+`GET /hostEvidence`, at the same pace. An engine that holds a host sheet
+answers with the sheet and a carrier for each topic it wants. The bridge
+hands the sheet up once and adds the carrier to that topic's record, so
+the edge can see which host asked and that it put something on chain. The
+bridge checks nothing and sets nothing new: an engine that answers 404
+offers none and is not asked again, and a topic with no carrier goes up as
+before.
+
 ### Behind a distributing relay
 
 A host deep inside a consumer's network has no lane of its own at the edge.
