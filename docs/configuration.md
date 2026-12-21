@@ -194,8 +194,8 @@ answers with its sheets and a carrier for each topic it wants. The bridge
 hands each sheet up once and adds the carrier to that topic's record, so
 the edge can see which host asked and that it put something on chain. The
 bridge checks nothing and sets nothing new: an engine that answers 404
-offers none and is not asked again, and a topic with no carrier goes up as
-before.
+offers none and is asked again after five minutes, and a topic with no
+carrier goes up as before.
 
 ### Behind a distributing relay
 

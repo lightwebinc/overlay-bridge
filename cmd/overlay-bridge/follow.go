@@ -90,8 +90,13 @@ type origin struct {
 	// offers none. What it last offered stands while it does not answer.
 	sheets     [][]byte
 	carriers   map[string][]byte
-	noEvidence bool
+	noEvidence time.Time // when it last answered that it offers none
 }
+
+// evidenceAgain is how long an engine that offers no evidence is left
+// before it is asked again: one funded and restarted is found without
+// restarting the bridge.
+const evidenceAgain = 5 * time.Minute
 
 // listPath is the standard route that lists an overlay host's topic managers.
 const listPath = "/listTopicManagers"
@@ -435,16 +440,16 @@ func (fo *follower) offerEvidence(ctx context.Context) {
 		return
 	}
 	for _, o := range fo.origins {
-		if o.static || o.noEvidence {
+		if o.static || (!o.noEvidence.IsZero() && time.Since(o.noEvidence) < evidenceAgain) {
 			continue
 		}
 		sheets, carriers, status, err := fo.askEvidence(ctx, o)
 		fo.mu.Lock()
 		switch {
 		case err == nil && status == http.StatusOK:
-			o.sheets, o.carriers = sheets, carriers
+			o.sheets, o.carriers, o.noEvidence = sheets, carriers, time.Time{}
 		case err == nil && (status == http.StatusNotFound || status == http.StatusMethodNotAllowed || status == http.StatusNotImplemented):
-			o.noEvidence, o.sheets, o.carriers = true, nil, nil
+			o.noEvidence, o.sheets, o.carriers = time.Now(), nil, nil
 		case err != nil:
 			fo.log.Debug("host evidence: an engine's answer is not usable; keeping what it last offered", "engine", o.base, "err", err)
 		}
