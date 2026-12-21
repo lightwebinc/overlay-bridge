@@ -1,9 +1,9 @@
 package main
 
 import (
-	"encoding/hex"
 	"bytes"
 	"context"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -62,6 +62,10 @@ const evidencePath = "/hostEvidence"
 
 // maxEvidence bounds the evidence answer read.
 const maxEvidence = 4 << 20
+
+// maxCarrier is the largest carrier passed up: a door keeps none larger
+// waiting, and a record has one datagram.
+const maxCarrier = 16 << 10
 
 type followRoute struct {
 	route  *feed.Route // for Matches
@@ -455,7 +459,16 @@ func (fo *follower) offerEvidence(ctx context.Context) {
 		}
 	}
 	for _, n := range fo.carried() {
-		if c := fo.originOf(n).carriers[n]; c != nil {
+		// The engine its route sends it to, else any engine that offers
+		// one (a topic a listing engine routes to a provider).
+		c := fo.originOf(n).carriers[n]
+		for _, o := range fo.origins {
+			if c != nil {
+				break
+			}
+			c = o.carriers[n]
+		}
+		if c != nil {
 			byTopic[n] = c
 		}
 	}
@@ -508,6 +521,9 @@ func (fo *follower) askEvidence(ctx context.Context, o *origin) (sheet []byte, c
 		c, err := hex.DecodeString(v)
 		if err != nil || len(c) == 0 {
 			return nil, nil, 0, fmt.Errorf("the carrier for %q is not hex", n)
+		}
+		if len(c) > maxCarrier {
+			continue // no hop would hold it, and it would not fit a record
 		}
 		carriers[strings.TrimSpace(n)] = c
 	}

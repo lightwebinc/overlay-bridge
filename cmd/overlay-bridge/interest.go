@@ -91,7 +91,11 @@ type announcer struct {
 	// is the host evidence carrier an engine offers for a topic; kept the
 	// engines' sheets handed upward. Each record is a.ext, then the proof,
 	// then the evidence.
-	signs    bool
+	signs bool
+	// setMu orders record writes: a record is built and sent under it, so
+	// the buyer and the follower never send an older record after a newer
+	// one. Not a.mu: the client may call onStatus from inside Set.
+	setMu    sync.Mutex
 	proof    map[interest.TopicID][]byte
 	evidence map[interest.TopicID][]byte
 	kept     map[[32]byte]bool
@@ -249,6 +253,8 @@ func deliveryExt(addr string) (netip.AddrPort, []byte, error) {
 // left it is withdrawn, so the edge stops delivering it. The others are left
 // as they are.
 func (a *announcer) update(names []string) {
+	a.setMu.Lock()
+	defer a.setMu.Unlock()
 	want := make(map[interest.TopicID]string, len(names))
 	for _, n := range names {
 		want[interest.TopicID(objfmt.TopicID(n))] = n
@@ -307,7 +313,14 @@ func (a *announcer) extLocked(id interest.TopicID) []byte {
 
 // setProof announces a topic with the stamp it was bought with.
 func (a *announcer) setProof(id interest.TopicID, carrier []byte) {
+	a.setMu.Lock()
+	defer a.setMu.Unlock()
 	a.mu.Lock()
+	if _, ok := a.names[id]; !ok {
+		// Dropped while it was being bought: not announced again.
+		a.mu.Unlock()
+		return
+	}
 	a.proof[id] = bytes.Clone(carrier)
 	ext := a.extLocked(id)
 	a.mu.Unlock()
@@ -323,6 +336,8 @@ func (a *announcer) setEvidence(byTopic map[string][]byte, sheets [][]byte) {
 	if !a.signs {
 		return
 	}
+	a.setMu.Lock()
+	defer a.setMu.Unlock()
 	type upd struct {
 		id  interest.TopicID
 		ext []byte

@@ -554,7 +554,7 @@ func run(c config, log *slog.Logger) error {
 				go reconcileTopics(ctx, c, next, log) // up to 15 s: never holds the next ask
 			}
 		}
-		if ann != nil {
+		if ann != nil && ann.signs {
 			// Host evidence the engines offer rides each topic's record up;
 			// an engine that offers none (404) is not asked again.
 			follow.evidence = ann.setEvidence
