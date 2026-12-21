@@ -22,8 +22,8 @@ github.com/lightwebinc/bcommon v0.63.0 h1:0P2NHaRqF2Ae99p1aun9pKDdUedQcFd8oV8aDB
 github.com/lightwebinc/bcommon v0.63.0/go.mod h1:6FgGYih3aJpxOu5liHtDfz2hdJ4SgsQAiYHU4dZM4aU=
 github.com/lightwebinc/bheader v0.1.3 h1:5i1+6e9SLpm0Ds9t8+tt7kqrV1Uu084BVuSBhQZsDi0=
 github.com/lightwebinc/bheader v0.1.3/go.mod h1:dpliImxwOtJYTlX5XXMcp5Tuc/ISDWl3eUQk/akdOms=
-github.com/lightwebinc/shard-common v0.32.0 h1:5pYBwIfq890rhl/6IVLNyAwhpL4lSPp/ZbYqovLjF7U=
-github.com/lightwebinc/shard-common v0.32.0/go.mod h1:Vgc53QrB3rgh7YKwZCRl92a7g0fizzRMm9wJ6v/fJCI=
+github.com/lightwebinc/shard-common v0.33.0 h1:QYR/EKFwgysYP3a2ku2wDdfLTOVYQl8nchH0fcD3ZWo=
+github.com/lightwebinc/shard-common v0.33.0/go.mod h1:Vgc53QrB3rgh7YKwZCRl92a7g0fizzRMm9wJ6v/fJCI=
 github.com/lightwebinc/teranode-bridge v0.13.6 h1:SEI5cZ+8Dq3z/QtpL65il/Wk1UB80LSw29PZodvdax0=
 github.com/lightwebinc/teranode-bridge v0.13.6/go.mod h1:fzbdeXFXQumgfcRxAkxU3UiYSILYzTzO/Rq80Y8U9NQ=
 github.com/mrz1836/go-whatsonchain v1.4.0 h1:dUIQB8F8gwim8fUjdjdq6eSJ/ii0XAFVG32KEEyIUMc=
