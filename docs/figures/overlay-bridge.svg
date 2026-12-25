@@ -1,0 +1,87 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 400" width="960" height="400" role="img" aria-labelledby="t d" font-family="Inter, 'Segoe UI', system-ui, -apple-system, sans-serif">
+  <title id="t">overlay-bridge: an unmodified overlay engine on a delivery fabric</title>
+  <desc id="d">The delivery fabric brings an object lane and a header lane to the bridge. The feed submits each delivered object to the engine, and the header store serves the engine as its chain tracker. A client's submission goes to the local engine first and is then published once onto the fabric, which fans it out to every subscribed host.</desc>
+  <defs>
+    <marker id="a" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M0 0L10 5L0 10z" fill="#9aa3b5"/>
+    </marker>
+    <marker id="b" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M0 0L10 5L0 10z" fill="#5b93f5"/>
+    </marker>
+    <style>
+      .box { fill: #14171e; stroke: #4a5366; stroke-width: 1.5; }
+      .node { fill: #0b1426; stroke: #5b93f5; stroke-width: 1.5; }
+      .key { fill: #2f6fde; }
+      .h { font-size: 15px; font-weight: 650; fill: #eef1f7; }
+      .s { font-size: 12.5px; fill: #b4bccb; }
+      .w { font-size: 15px; font-weight: 650; fill: #ffffff; }
+      .wb { font-size: 12px; font-weight: 500; fill: #ffffff; }
+      .lab { font-size: 12px; fill: #b4bccb; }
+      .line { stroke: #9aa3b5; stroke-width: 1.6; fill: none; }
+      .plane { stroke: #5b93f5; stroke-width: 2.4; fill: none; }
+    </style>
+  </defs>
+    <rect width="960" height="400" fill="#000000"/>
+
+  <!-- fabric -->
+  <rect class="box" x="24" y="60" width="160" height="186" rx="12"/>
+  <text class="h" x="40" y="92">Delivery fabric</text>
+  <text class="s" x="40" y="114">fans each object</text>
+  <text class="s" x="40" y="131">out to every</text>
+  <text class="s" x="40" y="148">subscribed host</text>
+
+  <!-- client -->
+  <rect class="box" x="24" y="268" width="160" height="76" rx="12"/>
+  <text class="h" x="40" y="298">Client</text>
+  <text class="s" x="40" y="319">POST /submit</text>
+
+  <!-- the bridge -->
+  <rect class="node" x="334" y="24" width="260" height="328" rx="14"/>
+  <text class="h" x="350" y="48">overlay-bridge</text>
+
+  <!-- lanes down -->
+  <path class="plane" d="M184 97H346" marker-end="url(#b)"/>
+  <text class="lab" x="196" y="89">object lane</text>
+  <path class="plane" d="M184 187H346" marker-end="url(#b)"/>
+  <text class="lab" x="196" y="179">header lane</text>
+
+  <!-- publication up -->
+  <path class="plane" d="M350 285H222V228H188" marker-end="url(#b)"/>
+  <text class="lab" x="232" y="252">one publication</text>
+  <text class="lab" x="232" y="268">per submission</text>
+  <path class="line" d="M184 313H346" marker-end="url(#a)"/>
+
+  <rect class="key" x="350" y="60" width="228" height="74" rx="9"/>
+  <text class="w" x="364" y="85">Feed</text>
+  <text class="wb" x="364" y="105">splits the delivery records,</text>
+  <text class="wb" x="364" y="121">submits each object</text>
+
+  <rect class="box" x="350" y="150" width="228" height="74" rx="9"/>
+  <text class="h" x="364" y="175">Header store</text>
+  <text class="s" x="364" y="195">checks proof of work,</text>
+  <text class="s" x="364" y="211">chains the headers</text>
+
+  <rect class="key" x="350" y="262" width="228" height="74" rx="9"/>
+  <text class="w" x="364" y="287">Submit facade</text>
+  <text class="wb" x="364" y="307">forwards to the engine first,</text>
+  <text class="wb" x="364" y="323">then publishes once</text>
+
+  <!-- engine -->
+  <rect class="box" x="724" y="60" width="212" height="276" rx="12"/>
+  <text class="h" x="740" y="92">Overlay engine</text>
+  <text class="s" x="740" y="114">released, unmodified,</text>
+  <text class="s" x="740" y="131">propagation switched off:</text>
+  <text class="s" x="740" y="148">it admits and indexes,</text>
+  <text class="s" x="740" y="165">never re-submits to</text>
+  <text class="s" x="740" y="182">another host</text>
+
+  <path class="line" d="M578 97H720" marker-end="url(#a)"/>
+  <text class="lab" x="606" y="89">POST /submit</text>
+  <path class="line" d="M724 187H582" marker-end="url(#a)"/>
+  <text class="lab" x="606" y="179">chain tracker</text>
+  <text class="lab" x="606" y="205">reads</text>
+  <path class="line" d="M578 299H720" marker-end="url(#a)"/>
+  <text class="lab" x="606" y="291">local admittance</text>
+
+  <text class="lab" x="24" y="384">The bridge speaks only the engine's published HTTP interfaces and holds no state of record.</text>
+</svg>
