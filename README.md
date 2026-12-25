@@ -17,20 +17,6 @@ against. The design is Paper 008, _The overlay bridge_ (link under Papers).
 
 ![overlay-bridge sits between a delivery fabric and an unmodified overlay engine: it feeds delivered objects and headers to the engine, and publishes each client submission once.](docs/figures/overlay-bridge.svg)
 
-```text
-   delivery (down)
-   fabric ══push══▶ overlay-bridge
-       object lane ─▶ feed ─▶ POST /submit (x-topics: matched) ─▶ engine
-       header lane ─▶ header store ◀── chain tracker reads ──── engine
-
-   publication (up)
-   client ─▶ facade (POST /submit) ─┬─▶ engine  (local admittance, real STEAK)
-                                    └─▶ up-tunnel ══▶ fabric ══▶ every subscribed host
-
-   engine: propagation switched off in configuration, so it admits and
-           indexes but never re-submits to another host
-```
-
 It is the application-tier sibling of
 [arcade-bridge](https://github.com/lightwebinc/arcade-bridge) and
 [teranode-bridge](https://github.com/lightwebinc/teranode-bridge). Where those
