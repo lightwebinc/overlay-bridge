@@ -15,6 +15,8 @@ publication goes out once and the network fans it out to every subscribed
 host, and the block-header lane feeds the chain tracker the engine verifies
 against. The design is Paper 008, _The overlay bridge_ (link under Papers).
 
+![overlay-bridge sits between a delivery fabric and an unmodified overlay engine: it feeds delivered objects and headers to the engine, and publishes each client submission once.](docs/figures/overlay-bridge.svg)
+
 ```text
    delivery (down)
    fabric ══push══▶ overlay-bridge
