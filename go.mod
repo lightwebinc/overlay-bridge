@@ -3,10 +3,10 @@ module github.com/lightwebinc/overlay-bridge
 go 1.27.2
 
 require (
-	github.com/bsv-blockchain/go-sdk v1.7.13
+	github.com/bsv-blockchain/go-sdk v1.7.14
 	github.com/decred/dcrd/dcrec/secp256k1/v4 v4.4.1
-	github.com/lightwebinc/bcommon v0.63.0
-	github.com/lightwebinc/bheader v0.4.0
+	github.com/lightwebinc/bcommon v0.67.1
+	github.com/lightwebinc/bheader v0.5.0
 	github.com/lightwebinc/shard-common v0.33.0
 	github.com/lightwebinc/teranode-bridge v0.13.6
 	github.com/prometheus/client_golang v1.25.0
