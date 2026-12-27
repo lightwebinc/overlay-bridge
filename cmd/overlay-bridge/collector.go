@@ -138,7 +138,7 @@ var (
 	descAlsoQueueCap = prometheus.NewDesc("overlay_bridge_also_queue_bytes_capacity",
 		"An also= target's byte bound (-also-queue-bytes).", []string{"route", "target"}, nil)
 	descConfig = prometheus.NewDesc("overlay_bridge_config_info",
-		"Always 1. Labels carry the run settings a measurement must be stamped with (R7): verify mode, network and finality, engine workers, GOMAXPROCS, GOGC, GOMEMLIMIT and the ECDSA verifier (-sig-verifier).",
+		"Always 1. Labels carry the run settings a measurement must be stamped with: verify mode, network and finality, engine workers, GOMAXPROCS, GOGC, GOMEMLIMIT and the ECDSA verifier (-sig-verifier).",
 		[]string{"verify", "verify_network", "verify_finality", "engine_workers", "gomaxprocs", "gogc", "gomemlimit", "sig_verifier"}, nil)
 )
 

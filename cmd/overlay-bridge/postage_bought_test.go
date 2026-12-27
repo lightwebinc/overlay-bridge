@@ -13,10 +13,10 @@ import (
 
 // A purchase is kept in the home's state, so a bridge started again on the
 // home renews a topic at 9/10 of its period, as the run that bought it
-// would have, and not only once the edge asks at the stamp's end (R173).
+// would have, and not only once the edge asks at the stamp's end.
 // Only a purchase still in its period is restored: one whose period ended
 // may sit in a free slot of the quota by now, and renewing it on the clock
-// would buy a stamp the edge does not ask for (R179). A record with no end,
+// would buy a stamp the edge does not ask for. A record with no end,
 // from an earlier version, is dropped.
 func TestPostageRestartRenewsOnItsOwnClock(t *testing.T) {
 	home := filepath.Join(t.TempDir(), "home")
