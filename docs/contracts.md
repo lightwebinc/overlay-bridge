@@ -152,7 +152,8 @@ answering 200.
 
 ## The subscription source
 
-An optional read at startup. With `-subscription-url` and
+An optional read at startup, repeated when the carried topics change
+(`-topics-from engine`). With `-subscription-url` and
 `-subscription-consumer` set, the bridge asks a subscription source which
 topics its consumer is subscribed to and logs any difference from `-topics`
 ([configuration](configuration.md#lanes-and-topics)). Any service that holds
@@ -160,7 +161,8 @@ consumer subscriptions can implement it by answering one request.
 
 ### Request
 
-One request, once, before the lanes open; it is not retried.
+One request before the lanes open, and one more at each change of the
+carried topics; a read that fails is not retried.
 
 | Element | Value |
 | --- | --- |

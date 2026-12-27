@@ -556,7 +556,8 @@ func run(c config, log *slog.Logger) error {
 		}
 		if ann != nil && ann.signs {
 			// Host evidence the engines offer rides each topic's record up;
-			// an engine that offers none (404) is not asked again.
+			// an engine that offers none (404) is asked again after five
+			// minutes.
 			follow.evidence = ann.setEvidence
 		}
 		tasks.go_("topics-follow", func(ctx context.Context) error { return follow.run(ctx, apply) })

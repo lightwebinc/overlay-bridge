@@ -51,7 +51,7 @@ that engine.
 
 A change is applied in order: the feed names deliveries of a new topic and
 the facade takes its submissions before the edge is asked for it (topic
-interest, above), and the edge is told of a topic gone, so it stops
+interest, below), and the edge is told of a topic gone, so it stops
 delivering it. Nothing else restarts: the lanes and the edge's other topics
 are not touched.
 
@@ -71,7 +71,11 @@ now and `overlay_bridge_topics_changes_total` counts the changes.
 
 Optional. With `-interest-upstream` the bridge tells its delivery edge which
 topics `-topics` needs, and logs the edge's answer for each topic by name.
-The protocol is a draft and its wire may still change.
+The protocol is
+[BRC-223](https://github.com/bsv-blockchain/BRCs/blob/master/transactions/0223.md).
+A bridge that does not sign speaks wire version 0; one that signs
+(`-interest-key-file` or `-postage-home`) speaks version 1. Neither version
+is frozen.
 
 | Flag | Default | Meaning |
 |---|---|---|
