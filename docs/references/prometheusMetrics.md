@@ -76,10 +76,18 @@ With `-pprof-listen` set, `net/http/pprof` is served on that loopback address
 | `overlay_bridge_lane_objects_total` | Counter | `lane` = `beef`, `header`; `outcome` = `objects`, `errors`, `rejected`, `bytes` | Objects (and bytes) read off a lane. |
 | `overlay_bridge_lane_connections_active` | Gauge | `lane` | Connections open on a lane. |
 | `overlay_bridge_lane_bound` | Gauge | `lane` | 1 when the lane's listener is open. |
+| `overlay_bridge_topics` | Gauge | none | Topics the bridge carries now: the names it maps delivered records to, may publish, and announces. Present only with `-topics-from engine` |
+| `overlay_bridge_topics_engine_up` | Gauge | `engine` | 1 when the last ask of an engine for its topics was answered (or the engine does not list them and `-topics` stands in), 0 when it failed and the bridge keeps what the engine last listed |
+| `overlay_bridge_topics_changes_total` | Counter | none | Times the carried topics changed because an engine's list did |
+| `overlay_bridge_interest_topics` | Gauge | `status` = `ok`, `pending`, `outside_bound`, `over_cap`, `not_served`, `bad_address` (only with `-interest-deliver-to`), or another refusal the edge names | Topics announced to the edge, by its answer. Anything but `ok` and `pending` is a topic whose objects are not arriving. Present only with `-interest-upstream`. See [topic interest](../configuration.md#topic-interest) |
+| `overlay_bridge_interest_upstream` | Gauge | `upstream`; `state` = `reachable`, `synced`, `held` | Each edge the bridge announces to: `reachable` 1 when it has answered since its last three losses in a row, `synced` 1 when it holds exactly what the bridge announced, `held` the topics it holds for this bridge |
+| `overlay_bridge_interest_events_total` | Counter | `upstream`; `event` = `timeout`, `sync`, `token`, `mismatch`, `signature_refused`, `sign_error` | Exchanges with an edge that went other than plainly: unanswered, a full replay, a new token (first contact, or the edge restarted), a set that differed, a signature the edge refused, a message the bridge could not sign |
+| `overlay_bridge_interest_postage_total` | Counter | `event` = `stamp`, `sheet`, `reclaimed` | Internet Postage spent on topic interest: a topic bought or renewed with one stamp, a sheet handed to the edge, a sheet whose used stamps' coin is back in the pool. Present only with `-postage-home` |
 
 Facade and publish series appear only in `-mode all`, and the engine queue,
 engine worker and `overlay_bridge_feed_shed_total` series only with an engine
-(`feed` and `all`). `-mode sink` still emits `overlay_bridge_feed_total` (a
+(`feed` and `all`). The topics series appear only with `-topics-from engine`,
+the interest series only with `-interest-upstream`. `-mode sink` still emits `overlay_bridge_feed_total` (a
 delivery on a topic in `-topics` counts as `outcome="sunk"`, any other as
 `unknown_topic`) and the header, tracker, guard, lane, build and config
 series. The verify, engine submit and queue-wait histograms are registered in

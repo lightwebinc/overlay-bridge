@@ -20,7 +20,7 @@ var submitBuckets = []float64{0.001, 0.0025, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25
 // free, up to the seconds a full queue takes to drain behind a slow engine.
 var waitBuckets = []float64{0.00001, 0.0001, 0.0005, 0.001, 0.0025, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1, 2.5, 5, 10, 30}
 
-// workBuckets cover per-object work counts (R2): a simple object is 1-2, a
+// workBuckets cover per-object work counts: a simple object is 1-2, a
 // deep or wide one tens, and a pathological one hundreds.
 var workBuckets = []float64{0, 1, 2, 3, 4, 6, 8, 12, 16, 24, 32, 64, 128, 256}
 
@@ -74,7 +74,7 @@ func newTimings() *timings {
 	for _, w := range workCounters {
 		t.work[w.name] = prometheus.NewHistogram(prometheus.HistogramOpts{
 			Name:    "overlay_bridge_verify_object_" + w.name,
-			Help:    "Per verified object (R2 work counter): " + w.help,
+			Help:    "Per verified object (work counter): " + w.help,
 			Buckets: workBuckets,
 		})
 	}

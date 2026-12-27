@@ -44,7 +44,7 @@ guard) is imported from teranode-bridge's public packages (`lanes`,
 
 ## Requirements
 
-- Go 1.26.2 or later
+- Go 1.27.2 or later
 - A released overlay services engine reachable as a bare origin
   ([ts-stack](https://github.com/bsv-blockchain/ts-stack) or
   [go-overlay-services](https://github.com/bsv-blockchain/go-overlay-services)),

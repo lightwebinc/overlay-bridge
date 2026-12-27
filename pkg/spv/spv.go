@@ -92,7 +92,7 @@ type Verdict struct {
 	// Transactions is the number of transactions in the object; Scripts is
 	// the number of input scripts run (inputs of unproven transactions).
 	Transactions, Scripts int
-	// Work counters (R2), set whenever the object parsed, whatever the
+	// Work counters, set whenever the object parsed, whatever the
 	// result. Inputs is every input of every transaction in the object.
 	// Proofs is the number of transactions carrying a merkle path. Depth is
 	// the object's ancestry depth: the longest chain of in-object parents

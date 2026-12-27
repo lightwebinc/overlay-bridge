@@ -556,7 +556,8 @@ func run(c config, log *slog.Logger) error {
 		}
 		if ann != nil && ann.signs {
 			// Host evidence the engines offer rides each topic's record up;
-			// an engine that offers none (404) is not asked again.
+			// an engine that offers none (404) is asked again after five
+			// minutes.
 			follow.evidence = ann.setEvidence
 		}
 		tasks.go_("topics-follow", func(ctx context.Context) error { return follow.run(ctx, apply) })
@@ -818,7 +819,7 @@ func buildStore(ctx context.Context, c config, log *slog.Logger) (*headers.Store
 	return headers.New(opt)
 }
 
-// configLabels is the overlay_bridge_config_info label set (R7): what a
+// configLabels is the overlay_bridge_config_info label set: what a
 // measurement of this process must be stamped with.
 func configLabels(c config) []string {
 	gogc := os.Getenv("GOGC")

@@ -21,8 +21,8 @@ import (
 //
 // FinalityIgnore is the overlay plane's policy and the default. Committed-
 // record carriers are non-final BY DESIGN: nLockTime 4102444800 (2100-01-01)
-// with a non-final input, so that they can never be mined (bbox docs/spec.md,
-// the committed-record ruling of 2026-09-24). An overlay admits them when
+// with a non-final input, so that they can never be mined (bbox docs/spec.md).
+// An overlay admits them when
 // their scripts, proofs and amounts are valid, which is what the TypeScript
 // engine does. go-sdk v1.7.2's spv.Verify applies bitcoin-sv's finality rule
 // with no way to switch it off alone, so this package runs its checks itself
